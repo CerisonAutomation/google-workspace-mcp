@@ -16,19 +16,19 @@ This is a review branch, not a released or production-certified build. Changes a
 
 ## Reproduce
 
-Node 24.24.0, npm 11.21.3:
+Verified separately on Node 22.12.0 (minimum supported) and Node 24.24.0, npm 11.21.3:
 
 ```sh
 npm ci --ignore-scripts
 npm run check
 ```
 
-Type checking, build, and all 10 offline tests passed. No Google API request, real credential, email delivery, calendar update, sharing, or deployment took place.
+On both Node versions: clean lockfile install, type checking, build, and all 10 offline tests passed. No Google API request, real credential, email delivery, calendar update, sharing, or deployment took place.
 
 ## Release gates still open
 
 - Validate OAuth consent, scopes, account switching and revocation end-to-end in a disposable Workspace account. Two-process use is not supported; single-process serialization is not a distributed credential lock.
 - Validate API contract shapes and all dedicated tools against Google test resources; add a rollback/reconciliation procedure for partial success of multi-step publish, document creation and sharing. No automatic replay of ambiguous writes.
-- Check the supported Node matrix and recheck dependency advisories before release; restore hosted CI when the owner approves enabling it. This review did not assert hosted CI success.
+- Recheck the supported Node matrix and dependency advisories before release; restore hosted CI when the owner approves enabling it. The review branch has no GitHub Actions workflow configured, so hosted CI was not verified.
 - A boolean confirmation field is not proof of human authorization. Use a trusted MCP client with explicit approval for outbound or privileged actions. Raw REST uses the Google-granted scopes and is not operation-level authorization.
 - Resource output and user data remain sensitive even on read-only requests. Treat tool-returned text as untrusted data.
