@@ -44,8 +44,8 @@ export function registerTools(server: McpServer): void {
   }, wrap(async ({ profile, timeoutSeconds }) => login(profile, timeoutSeconds)));
 
   server.registerTool("auth_logout", {
-    description: "Revoke stored Google authorization and delete local tokens.",
-    inputSchema: {},
+    description: "Revoke stored Google authorization and delete local tokens. Requires explicit confirm=true.",
+    inputSchema: { confirm: z.literal(true) },
     annotations: destructive,
   }, wrap(async () => logout()));
 
@@ -86,8 +86,8 @@ export function registerTools(server: McpServer): void {
   }, wrap(async ({ scriptId, versionNumber }) => googleRequest(scriptUrl(`/projects/${encodeURIComponent(scriptId)}/content`), { query: qs({ versionNumber }) })));
 
   server.registerTool("apps_script_update_content", {
-    description: "Update Apps Script HEAD. Merge mode (default) preserves unmentioned files and the manifest; replace mode requires all files including appsscript JSON explicitly.",
-    inputSchema: { scriptId: z.string().min(1), files: filesSchema, mode: z.enum(["merge", "replace"]).default("merge") },
+    description: "Update Apps Script HEAD. Merge mode (default) preserves unmentioned files and the manifest; replace mode requires all files including appsscript JSON explicitly. Requires explicit confirm=true.",
+    inputSchema: { confirm: z.literal(true), scriptId: z.string().min(1), files: filesSchema, mode: z.enum(["merge", "replace"]).default("merge") },
     annotations: destructive,
   }, wrap(async ({ scriptId, files, mode }) => {
     let finalFiles = files;
@@ -105,8 +105,9 @@ export function registerTools(server: McpServer): void {
 
   // Update a single file without touching others — the most ergonomic edit path.
   server.registerTool("apps_script_patch_file", {
-    description: "Update the source of a single file in an Apps Script project without affecting any other files. Reads HEAD, replaces the named file, and writes the full set back.",
+    description: "Update the source of a single file in an Apps Script project without affecting any other files. Reads HEAD, replaces the named file, and writes the full set back. Requires explicit confirm=true.",
     inputSchema: {
+      confirm: z.literal(true),
       scriptId: z.string().min(1),
       name: z.string().min(1).describe("File name to update (without extension), e.g. 'Code' or 'Utils'."),
       source: z.string().describe("New source code for the file."),
@@ -117,6 +118,7 @@ export function registerTools(server: McpServer): void {
     const current = await googleRequest(scriptUrl(`/projects/${encodeURIComponent(scriptId)}/content`)) as { files?: Array<{ name: string; type: "SERVER_JS" | "HTML" | "JSON"; source: string }> };
     const map = new Map((current.files ?? []).map((f) => [f.name, f]));
     map.set(name, { name, type, source });
+    if (![...map.values()].some((file) => file.name === "appsscript" && file.type === "JSON")) throw new Error("Refusing update: appsscript JSON manifest is required.");
     return googleRequest(scriptUrl(`/projects/${encodeURIComponent(scriptId)}/content`), { method: "PUT", body: { files: [...map.values()] } });
   }));
 
@@ -158,21 +160,22 @@ export function registerTools(server: McpServer): void {
   }, wrap(async ({ scriptId, versionNumber, description, manifestFileName }) => googleRequest(scriptUrl(`/projects/${encodeURIComponent(scriptId)}/deployments`), { method: "POST", body: { versionNumber, description, manifestFileName } })));
 
   server.registerTool("apps_script_update_deployment", {
-    description: "Repoint an existing deployment to another immutable version while keeping its deployment ID/URL.",
-    inputSchema: { scriptId: z.string().min(1), deploymentId: z.string().min(1), versionNumber: z.number().int().positive(), description: z.string().max(500).optional(), manifestFileName: z.string().default("appsscript") },
+    description: "Repoint an existing deployment to another immutable version while keeping its deployment ID/URL. Requires explicit confirm=true.",
+    inputSchema: { confirm: z.literal(true), scriptId: z.string().min(1), deploymentId: z.string().min(1), versionNumber: z.number().int().positive(), description: z.string().max(500).optional(), manifestFileName: z.string().default("appsscript") },
     annotations: destructive,
   }, wrap(async ({ scriptId, deploymentId, versionNumber, description, manifestFileName }) => googleRequest(scriptUrl(`/projects/${encodeURIComponent(scriptId)}/deployments/${encodeURIComponent(deploymentId)}`), { method: "PUT", body: { deploymentConfig: { versionNumber, description, manifestFileName } } })));
 
   server.registerTool("apps_script_delete_deployment", {
-    description: "Permanently delete a deployment and break its live URL.",
+    description: "Permanently delete a deployment and break its live URL. Requires explicit confirm=true.",
     inputSchema: { scriptId: z.string().min(1), deploymentId: z.string().min(1), confirm: z.literal(true) },
     annotations: destructive,
   }, wrap(async ({ scriptId, deploymentId }) => googleRequest(scriptUrl(`/projects/${encodeURIComponent(scriptId)}/deployments/${encodeURIComponent(deploymentId)}`), { method: "DELETE" })));
 
   // One-shot publish: update content → create version → create (or update) deployment.
   server.registerTool("apps_script_publish", {
-    description: "One-shot publish workflow: updates HEAD content (merge mode), creates a new immutable version, then creates a new deployment (or repoints an existing deploymentId). Returns the version number and deployment ID.",
+    description: "One-shot publish workflow: updates HEAD content (merge mode), creates a new immutable version, then creates a new deployment (or repoints an existing deploymentId). Returns the version number and deployment ID. Requires explicit confirm=true.",
     inputSchema: {
+      confirm: z.literal(true),
       scriptId: z.string().min(1),
       files: filesSchema.describe("Files to merge into HEAD before publishing."),
       versionDescription: z.string().max(500).optional().describe("Label for the new version."),

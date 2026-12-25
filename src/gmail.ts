@@ -16,9 +16,12 @@ function b64url(s: string): string {
     .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 function encodeHeader(v: string): string {
-  return /^[\x00-\x7F]*$/.test(v) ? v : `=?UTF-8?B?${b64url(v)}?=`;
+  return /^[\x00-\x7F]*$/.test(v) ? v : `=?UTF-8?B?${Buffer.from(v, "utf8").toString("base64")}?=`;
 }
 function buildRaw(o: { to: string; subject: string; body: string; cc?: string; bcc?: string; html?: boolean; threadId?: string; replyToMessageId?: string }): string {
+  for (const value of [o.to, o.cc, o.bcc, o.subject, o.replyToMessageId]) {
+    if (value !== undefined && /[\r\n\0]/.test(value)) throw new Error("Email header values must not contain control line breaks.");
+  }
   const lines = [`To: ${o.to}`];
   if (o.cc) lines.push(`Cc: ${o.cc}`);
   if (o.bcc) lines.push(`Bcc: ${o.bcc}`);
@@ -101,9 +104,9 @@ export function registerGmailTools(server: McpServer): void {
   }));
 
   server.registerTool("gmail_send", {
-    description: "Send an email from the authenticated Gmail account.",
-    inputSchema: mailInputSchema,
-    annotations: w,
+    description: "Send an email from the authenticated Gmail account. Requires explicit confirm=true.",
+    inputSchema: { ...mailInputSchema, confirm: z.literal(true) },
+    annotations: d,
   }, wrap(async (args) =>
     googleRequest(`${BASE}/messages/send`, { method: "POST", body: { raw: buildRaw(args), ...(args.threadId ? { threadId: args.threadId } : {}) } })
   ));
@@ -130,8 +133,8 @@ export function registerGmailTools(server: McpServer): void {
   }));
 
   server.registerTool("gmail_trash", {
-    description: "Move a message to trash.",
-    inputSchema: { messageId: z.string().min(1).describe("Message ID to trash.") },
+    description: "Move a message to trash. Requires explicit confirm=true.",
+    inputSchema: { confirm: z.literal(true), messageId: z.string().min(1).describe("Message ID to trash.") },
     annotations: d,
   }, wrap(async ({ messageId }) =>
     googleRequest(`${BASE}/messages/${enc(messageId)}/trash`, { method: "POST" })

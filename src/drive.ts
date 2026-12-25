@@ -103,14 +103,15 @@ export function registerDriveTools(server: McpServer): void {
   }));
 
   server.registerTool("drive_share_file", {
-    description: "Share a Drive file with a user, group, or domain.",
+    description: "Share a Drive file with a user, group, or domain. Requires explicit confirm=true.",
     inputSchema: {
+      confirm: z.literal(true),
       fileId: z.string().min(1).describe("Drive file ID."),
       emailAddress: z.string().email().describe("Email address to share with."),
       role: z.enum(["reader", "commenter", "writer", "fileOrganizer", "organizer", "owner"]).default("reader").describe("Permission role."),
       sendNotificationEmail: z.boolean().default(false).describe("Whether Google sends a sharing notification email."),
     },
-    annotations: w,
+    annotations: d,
   }, wrap(async ({ fileId, emailAddress, role, sendNotificationEmail }) =>
     googleRequest(`${BASE}/${enc(fileId)}/permissions`, { method: "POST", query: { sendNotificationEmail: String(sendNotificationEmail), ...allDrives }, body: { type: "user", role, emailAddress } })
   ));

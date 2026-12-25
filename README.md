@@ -24,7 +24,7 @@ Tokens and imported client configuration are stored under `~/.config/unified-app
 ## Install
 
 ```bash
-npm install
+npm ci --ignore-scripts
 npm run build
 ```
 
@@ -66,7 +66,7 @@ claude mcp add --transport stdio --scope user unified-appscript -- node /absolut
 - Credential files use mode `0600`; their directory uses `0700`.
 - Project writes preserve unmentioned files by default and refuse to lose `appsscript.json`.
 - Writes are not automatically retried, preventing duplicate versions, deployments or executions.
-- Destructive operations require an explicit confirmation parameter and remain subject to the MCP client's approval UI.
+- Tools annotated destructive (including Apps Script publish/update, Gmail send/trash, Drive sharing, and Sheets/Docs destructive edits) require explicit `confirm: true`, in addition to the client's approval UI. This is a server-side input guard, not proof of human authorization. Raw REST non-GET operations require the same confirmation. Existing clients must add the new parameter to their calls. API redirects and nonstandard ports are refused; HTTP error messages omit response bodies.
 
 ## Validation
 
@@ -74,7 +74,7 @@ claude mcp add --transport stdio --scope user unified-appscript -- node /absolut
 npm run check
 ```
 
-CI runs type checking, compilation and tests on Node.js 20 and 22.
+Run locally with Node.js 20+ using the committed npm lockfile. GitHub-hosted CI is not currently configured; this is a reproducible local gate, not evidence of hosted CI success. The regression tests use an in-memory MCP transport and synthetic mocked network data; they do not call Google or use real credentials. Before release, run the same gate on supported Node versions and validate OAuth consent, scopes, account isolation and deployment rollback in a dedicated test Google Workspace.
 
 ## Research
 

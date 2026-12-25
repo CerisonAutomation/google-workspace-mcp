@@ -13,6 +13,7 @@ export class GoogleApiError extends Error {
 export function assertAllowedGoogleUrl(input: string): URL {
   const url = new URL(input);
   if (url.protocol !== "https:" || !ALLOWED_HOSTS.has(url.hostname)) throw new Error(`Google API host is not allowlisted: ${url.hostname}`);
+  if (url.port) throw new Error("Nonstandard Google API ports are forbidden.");
   if (url.username || url.password) throw new Error("Credentials in URLs are forbidden.");
   return url;
 }
@@ -26,6 +27,7 @@ export async function googleRequest(input: string, options: { method?: string; b
   const method = (options.method ?? "GET").toUpperCase();
   const response = await fetch(url, {
     method,
+    redirect: "error",
     headers: { authorization: `Bearer ${token}`, accept: "application/json", ...(options.body === undefined ? {} : { "content-type": "application/json" }) },
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
     signal: AbortSignal.timeout(60_000)
@@ -33,7 +35,7 @@ export async function googleRequest(input: string, options: { method?: string; b
   const responseText = await response.text();
   let data: unknown = { ok: true, status: response.status };
   if (responseText) { try { data = JSON.parse(responseText); } catch { data = responseText; } }
-  if (!response.ok) throw new GoogleApiError(response.status, data, `Google API request failed (${response.status}): ${typeof data === "string" ? data : JSON.stringify(data)}`);
+  if (!response.ok) throw new GoogleApiError(response.status, undefined, `Google API request failed (HTTP ${response.status}). Verify permissions and request parameters.`);
   return data;
 }
 

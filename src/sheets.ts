@@ -56,8 +56,8 @@ export function registerSheetsTools(server: McpServer): void {
   }));
 
   server.registerTool("sheets_write", {
-    description: "Overwrite a range of cells with new values. Existing data outside the written range is untouched.",
-    inputSchema: { spreadsheetId: idSchema, range: rangeSchema, values: valuesSchema },
+    description: "Overwrite a range of cells with new values. Existing data outside the written range is untouched. Requires explicit confirm=true.",
+    inputSchema: { confirm: z.literal(true), spreadsheetId: idSchema, range: rangeSchema, values: valuesSchema },
     annotations: d,
   }, wrap(async ({ spreadsheetId, range, values }) =>
     googleRequest(`${BASE}/${enc(spreadsheetId)}/values/${enc(range)}`, { method: "PUT", query: { valueInputOption: "USER_ENTERED" }, body: { values } })
@@ -72,8 +72,8 @@ export function registerSheetsTools(server: McpServer): void {
   ));
 
   server.registerTool("sheets_clear", {
-    description: "Clear all values in a range (preserves formatting).",
-    inputSchema: { spreadsheetId: idSchema, range: rangeSchema },
+    description: "Clear all values in a range (preserves formatting). Requires explicit confirm=true.",
+    inputSchema: { confirm: z.literal(true), spreadsheetId: idSchema, range: rangeSchema },
     annotations: d,
   }, wrap(async ({ spreadsheetId, range }) =>
     googleRequest(`${BASE}/${enc(spreadsheetId)}/values/${enc(range)}:clear`, { method: "POST" })
@@ -105,8 +105,8 @@ export function registerSheetsTools(server: McpServer): void {
   ));
 
   server.registerTool("sheets_batch_update", {
-    description: "Run raw Sheets batchUpdate requests (format cells, delete rows, merge, resize columns, etc.).",
-    inputSchema: { spreadsheetId: idSchema, requests: z.array(z.record(z.string(), z.unknown())).min(1).describe("Array of Sheets API request objects.") },
+    description: "Run raw Sheets batchUpdate requests (format cells, delete rows, merge, resize columns, etc.). Requires explicit confirm=true.",
+    inputSchema: { confirm: z.literal(true), spreadsheetId: idSchema, requests: z.array(z.record(z.string(), z.unknown())).min(1).describe("Array of Sheets API request objects.") },
     annotations: d,
   }, wrap(async ({ spreadsheetId, requests }) =>
     googleRequest(`${BASE}/${enc(spreadsheetId)}:batchUpdate`, { method: "POST", body: { requests } })

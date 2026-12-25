@@ -137,9 +137,9 @@ async function loadToken(): Promise<StoredToken | undefined> {
 async function refresh(client: OAuthClient, refreshToken: string): Promise<StoredToken> {
   const body = new URLSearchParams({ client_id: client.client_id, refresh_token: refreshToken, grant_type: "refresh_token" });
   if (client.client_secret) body.set("client_secret", client.client_secret);
-  const response = await fetch(TOKEN_URL, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body });
+  const response = await fetch(TOKEN_URL, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body, redirect: "error", signal: AbortSignal.timeout(30_000) });
   const data = await response.json() as Record<string, unknown>;
-  if (!response.ok || typeof data.access_token !== "string") throw new Error(`OAuth refresh failed (${response.status}): ${JSON.stringify(data)}`);
+  if (!response.ok || typeof data.access_token !== "string") throw new Error(`OAuth refresh failed (HTTP ${response.status}).`);
   const token: StoredToken = { access_token: data.access_token, refresh_token: refreshToken, expires_at: Date.now() + Number(data.expires_in ?? 3600) * 1000, scope: typeof data.scope === "string" ? data.scope : undefined, token_type: typeof data.token_type === "string" ? data.token_type : "Bearer" };
   await atomicJson(TOKEN_FILE, token);
   return token;
@@ -161,7 +161,7 @@ function pkce(): { verifier: string; challenge: string } {
 
 async function accountEmail(token: string): Promise<string | undefined> {
   try {
-    const response = await fetch("https://openidconnect.googleapis.com/v1/userinfo", { headers: { authorization: `Bearer ${token}` } });
+    const response = await fetch("https://openidconnect.googleapis.com/v1/userinfo", { headers: { authorization: `Bearer ${token}` }, redirect: "error", signal: AbortSignal.timeout(15_000) });
     if (!response.ok) return undefined;
     return (await response.json() as { email?: string }).email;
   } catch { return undefined; }
@@ -181,8 +181,9 @@ export async function login(profile: ScopeProfile = "apps-script", timeoutSecond
   const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
   authUrl.search = new URLSearchParams({ client_id: client.client_id, redirect_uri: redirectUri, response_type: "code", scope: [...SCOPE_PROFILES[profile]].join(" "), access_type: "offline", prompt: "consent", include_granted_scopes: "true", state, code_challenge: challenge, code_challenge_method: "S256" }).toString();
 
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const codePromise = new Promise<string>((resolveCode, reject) => {
-    const timer = setTimeout(() => reject(new Error(`OAuth callback timed out after ${timeoutSeconds} seconds.`)), timeoutSeconds * 1000);
+    timer = setTimeout(() => reject(new Error(`OAuth callback timed out after ${timeoutSeconds} seconds.`)), timeoutSeconds * 1000);
     server.on("request", (request, response) => {
       const url = new URL(request.url ?? "/", redirectUri);
       if (url.pathname !== "/oauth2/callback") { response.writeHead(404).end(); return; }
@@ -199,19 +200,21 @@ export async function login(profile: ScopeProfile = "apps-script", timeoutSecond
       resolveCode(code);
     });
   });
-  await open(authUrl.toString(), { wait: false });
+  // Attach a rejection handler before opening the browser; cleanup even when launch fails.
+  void codePromise.catch(() => {});
   try {
+    await open(authUrl.toString(), { wait: false });
     const code = await codePromise;
     const body = new URLSearchParams({ client_id: client.client_id, code, code_verifier: verifier, grant_type: "authorization_code", redirect_uri: redirectUri });
     if (client.client_secret) body.set("client_secret", client.client_secret);
-    const response = await fetch(TOKEN_URL, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body });
+    const response = await fetch(TOKEN_URL, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body, redirect: "error", signal: AbortSignal.timeout(30_000) });
     const data = await response.json() as Record<string, unknown>;
-    if (!response.ok || typeof data.access_token !== "string") throw new Error(`OAuth exchange failed (${response.status}): ${JSON.stringify(data)}`);
+    if (!response.ok || typeof data.access_token !== "string") throw new Error(`OAuth exchange failed (HTTP ${response.status}).`);
     const previous = await loadToken();
     const token: StoredToken = { access_token: data.access_token, refresh_token: typeof data.refresh_token === "string" ? data.refresh_token : previous?.refresh_token, expires_at: Date.now() + Number(data.expires_in ?? 3600) * 1000, scope: typeof data.scope === "string" ? data.scope : undefined, token_type: typeof data.token_type === "string" ? data.token_type : "Bearer", email: await accountEmail(data.access_token) };
     await atomicJson(TOKEN_FILE, token);
     return { connected: true, email: token.email, profile, scopes: token.scope?.split(" "), credentialFile: TOKEN_FILE };
-  } finally { server.close(); }
+  } finally { clearTimeout(timer); server.close(); server.closeAllConnections(); }
 }
 
 export async function authStatus(): Promise<Record<string, unknown>> {
@@ -229,7 +232,7 @@ export async function logout(): Promise<Record<string, unknown>> {
   const token = await loadToken();
   const revocable = token?.refresh_token ?? token?.access_token;
   if (revocable && !process.env.GOOGLE_ACCESS_TOKEN && !process.env.GOOGLE_REFRESH_TOKEN) {
-    try { await fetch(REVOKE_URL, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token: revocable }) }); } catch { /* local deletion still proceeds */ }
+    try { await fetch(REVOKE_URL, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token: revocable }), redirect: "error", signal: AbortSignal.timeout(15_000) }); } catch { /* local deletion still proceeds */ }
   }
   await rm(TOKEN_FILE, { force: true });
   return { disconnected: true, note: process.env.GOOGLE_ACCESS_TOKEN || process.env.GOOGLE_REFRESH_TOKEN ? "Environment credentials remain active until removed from the MCP configuration." : undefined };

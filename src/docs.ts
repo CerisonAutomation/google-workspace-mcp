@@ -60,8 +60,9 @@ export function registerDocsTools(server: McpServer): void {
   ));
 
   server.registerTool("docs_batch_update", {
-    description: "Run raw Google Docs batchUpdate requests (format text, insert tables, replace text, etc.).",
+    description: "Run raw Google Docs batchUpdate requests (format text, insert tables, replace text, etc.). Requires explicit confirm=true.",
     inputSchema: {
+      confirm: z.literal(true),
       documentId: z.string().min(1).describe("Google Doc ID."),
       requests: z.array(z.record(z.string(), z.unknown())).min(1).describe("Array of Docs API request objects."),
     },
@@ -71,8 +72,9 @@ export function registerDocsTools(server: McpServer): void {
   ));
 
   server.registerTool("docs_replace_text", {
-    description: "Find and replace all occurrences of a string in a Google Doc.",
+    description: "Find and replace all occurrences of a string in a Google Doc. Requires explicit confirm=true.",
     inputSchema: {
+      confirm: z.literal(true),
       documentId: z.string().min(1).describe("Google Doc ID."),
       find: z.string().min(1).describe("Text to search for."),
       replaceWith: z.string().describe("Replacement text."),
