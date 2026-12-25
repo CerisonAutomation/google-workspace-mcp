@@ -225,3 +225,39 @@ test("Calendar continuation keeps its original time window and Sheets returns co
   assert.equal(calls[2].searchParams.get("pageToken"), "fixture-page");
   assert.match(calls[2].searchParams.get("fields"), /nextPageToken/);
 });
+
+test("publish reports a confirmed deployment ID and rejects an unexpected ID without replay", async (t) => {
+  const client = await connectFixture(t);
+  let mode = "new";
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    const path = new URL(String(url)).pathname;
+    requests.push([opts.method, path]);
+    if (path.endsWith("/content") && opts.method === "GET") return json({ files: [{ name: "appsscript", type: "JSON", source: "{}" }] });
+    if (path.endsWith("/content") && opts.method === "PUT") return json({});
+    if (path.endsWith("/versions")) return json({ versionNumber: 8 });
+    return json({ deploymentId: mode === "new" ? "fixture-new-deployment" : "different-deployment" });
+  });
+  const args = { scriptId: "fixture-script", confirm: true, files: [{ name: "Code", type: "SERVER_JS", source: "function run() {}" }] };
+  const created = await call(client, "apps_script_publish", args);
+  assert.notEqual(created.isError, true);
+  assert.equal(JSON.parse(created.content[0].text).deployment.deploymentId, "fixture-new-deployment");
+  mode = "mismatch";
+  const mismatch = await call(client, "apps_script_publish", { ...args, deploymentId: "fixture-existing-deployment" });
+  assert.equal(mismatch.isError, true);
+  assert.match(mismatch.content[0].text, /version 8.*no deployment ID was confirmed/);
+  assert.equal(requests.length, 8);
+  assert.deepEqual(requests.at(-1), ["PUT", "/v1/projects/fixture-script/deployments/fixture-existing-deployment"]);
+});
+
+test("serialized tool response is bounded even when Docs duplicates a single HTTP response", async (t) => {
+  const client = await connectFixture(t);
+  t.mock.method(globalThis, "fetch", async () => json({
+    title: "Fixture",
+    body: { content: [{ paragraph: { elements: [{ textRun: { content: "x".repeat(4.5 * 1024 * 1024) } }] } }] }
+  }));
+  const result = await call(client, "docs_get", { documentId: "fixture-document" });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /tool result exceeds 8 MiB/);
+  assert.doesNotMatch(result.content[0].text, /xxxxxxxxxxxxxxxx/);
+});

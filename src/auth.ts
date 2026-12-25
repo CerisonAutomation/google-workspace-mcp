@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createServer } from "node:http";
-import { constants } from "node:fs";
+import { constants, lstatSync, unlinkSync } from "node:fs";
 import { chmod, lstat, mkdir, open as openFile, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -12,6 +12,7 @@ import open from "open";
 export const APP_CONFIG_DIR = join(homedir(), ".config", "unified-appscript-mcp");
 const CLIENT_FILE = join(APP_CONFIG_DIR, "client.json");
 const TOKEN_FILE = join(APP_CONFIG_DIR, "credentials.json");
+const LEASE_FILE = join(APP_CONFIG_DIR, "server.lock");
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const REVOKE_URL = "https://oauth2.googleapis.com/revoke";
 
@@ -98,6 +99,54 @@ async function atomicJson(path: string, data: unknown): Promise<void> {
     await chmod(temp, 0o600);
     await rename(temp, path);
   } finally { await rm(temp, { force: true }); }
+}
+
+// One compliant stdio process per local credential directory. O_EXCL is the
+// ownership boundary; never use PID age alone to steal an existing lease.
+// If a process crashes mid-write, a stale marker deliberately requires a
+// human to verify that the process is gone and reconcile uncertain writes.
+let serverLeaseHeld = false;
+export async function acquireServerLease(): Promise<() => void> {
+  if (serverLeaseHeld) throw new Error("This process already owns the Google MCP credential lease.");
+  await mkdir(APP_CONFIG_DIR, { recursive: true, mode: 0o700 });
+  if (!await checkPrivatePath(APP_CONFIG_DIR, "directory")) throw new Error("Google MCP credential directory is unavailable.");
+  let handle;
+  try {
+    handle = await openFile(LEASE_FILE, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      // Unsafe existing paths are rejected, not followed or replaced.
+      await checkPrivatePath(LEASE_FILE, "file");
+      throw new Error("Google MCP credential directory is already leased or has a stale server.lock. Stop the other server; never remove a live lease.");
+    }
+    throw error;
+  }
+
+  let owned: Stats;
+  try {
+    owned = await handle.stat();
+    assertPrivateStats(owned, "file");
+    await handle.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + "\n");
+    await handle.sync();
+  } finally { await handle.close(); }
+  serverLeaseHeld = true;
+
+  // Synchronous cleanup is essential: the Node exit event cannot await work.
+  // Never remove a replacement path or a lease after interrupted tool/auth
+  // activity. A stale marker is safer than silently resuming uncertain writes.
+  let finished = false;
+  return () => {
+    if (finished || activeOperations > 0 || changingCredentials || activeRefresh) return;
+    finished = true;
+    try {
+      const current = lstatSync(LEASE_FILE);
+      if (current.isFile() && current.dev === owned.dev && current.ino === owned.ino) unlinkSync(LEASE_FILE);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        console.error("Google MCP credential lease not removed; review server.lock before restarting.");
+      }
+    } finally { serverLeaseHeld = false; }
+  };
 }
 
 export function parseOAuthClient(raw: unknown, source = "unknown"): OAuthClient {
@@ -363,9 +412,10 @@ async function loginInteractive(profile: ScopeProfile, timeoutSeconds: number): 
 }
 
 export async function authStatus(): Promise<Record<string, unknown>> {
-  const client = await detectOAuthClient();
-  const token = await loadToken();
   const env = !!(process.env.GOOGLE_ACCESS_TOKEN || process.env.GOOGLE_REFRESH_TOKEN);
+  // An explicit access token is independent of unrelated stored credentials.
+  const client = process.env.GOOGLE_ACCESS_TOKEN && !process.env.GOOGLE_OAUTH_CLIENT_ID ? undefined : await detectOAuthClient();
+  const token = env ? undefined : await loadToken();
   let valid = false;
   let email: string | undefined;
   if (env || (client && token)) {

@@ -22,6 +22,7 @@ test("stored credential paths reject broad permissions and symlinks before acces
   t.mock.method(globalThis, "fetch", async (url) => {
     calls++;
     if (revokeFixture && String(url) === "https://oauth2.googleapis.com/revoke") return revokeFixture();
+    if (process.env.GOOGLE_ACCESS_TOKEN === "fixture-explicit" && String(url) === "https://openidconnect.googleapis.com/v1/userinfo") return new Response(JSON.stringify({ email: "fixture@example.invalid" }));
     throw new Error("Unexpected network call");
   });
   const auth = await import("../dist/auth.js");
@@ -44,13 +45,20 @@ test("stored credential paths reject broad permissions and symlinks before acces
   await assert.rejects(auth.getAccessToken(), /non-symlink path/);
   await assert.rejects(auth.logout(), /non-symlink path/);
   assert.equal(await readFile(outside, "utf8"), token);
+  // Active environment credentials do not load unrelated unsafe local tokens.
+  process.env.GOOGLE_ACCESS_TOKEN = "fixture-explicit";
+  const status = await auth.authStatus();
+  assert.equal(status.valid, true);
+  assert.equal(status.email, "fixture@example.invalid");
+  delete process.env.GOOGLE_ACCESS_TOKEN;
+  assert.equal(await readFile(outside, "utf8"), token);
   await rm(auth.APP_CONFIG_DIR, { recursive: true });
   const outsideDir = join(home, "outside-dir");
   await mkdir(outsideDir, { mode: 0o700 });
   await writeFile(join(outsideDir, "credentials.json"), token, { mode: 0o600 });
   await symlink(outsideDir, auth.APP_CONFIG_DIR);
   await assert.rejects(auth.getAccessToken(), /non-symlink path/);
-  assert.equal(calls, 0);
+  assert.equal(calls, 1);
 
   // The inverse gate: a pending credential mutation rejects ordinary tools.
   await rm(auth.APP_CONFIG_DIR);
@@ -67,5 +75,5 @@ test("stored credential paths reject broad permissions and symlinks before acces
   } finally { release(); }
   assert.equal((await logout).revoked, true);
   await assert.rejects(readFile(file), { code: "ENOENT" });
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
 });
