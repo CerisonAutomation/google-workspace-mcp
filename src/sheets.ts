@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { googleRequest } from "./google.js";
+import { driveQueryLiteral, googleRequest } from "./google.js";
 
 const enc = encodeURIComponent;
 const BASE = "https://sheets.googleapis.com/v4/spreadsheets";
@@ -25,7 +25,7 @@ export function registerSheetsTools(server: McpServer): void {
     annotations: r,
   }, wrap(async ({ nameContains }) => {
     let q = "mimeType='application/vnd.google-apps.spreadsheet' and trashed=false";
-    if (nameContains) q += ` and name contains '${nameContains.replace(/'/g, "\\'")}'`;
+    if (nameContains) q += ` and name contains ${driveQueryLiteral(nameContains)}`;
     return googleRequest("https://www.googleapis.com/drive/v3/files", { query: { q, pageSize: 100, fields: "files(id,name,modifiedTime,webViewLink)", orderBy: "modifiedTime desc", supportsAllDrives: true, includeItemsFromAllDrives: true } });
   }));
 
@@ -80,13 +80,15 @@ export function registerSheetsTools(server: McpServer): void {
   ));
 
   server.registerTool("sheets_create", {
-    description: "Create a new Google Spreadsheet and optionally share it immediately.",
+    description: "Create a new Google Spreadsheet. Sharing it immediately requires explicit confirm=true.",
     inputSchema: {
       title: z.string().min(1).describe("Title of the new spreadsheet."),
       shareWithEmail: z.string().email().optional().describe("If provided, share the new spreadsheet with this email as editor."),
+      confirm: z.boolean().default(false).describe("Required if sharing with another person."),
     },
     annotations: w,
-  }, wrap(async ({ title, shareWithEmail }) => {
+  }, wrap(async ({ title, shareWithEmail, confirm }) => {
+    if (shareWithEmail && !confirm) throw new Error("Sharing a spreadsheet requires confirm=true.");
     const sheet = await googleRequest(`${BASE}`, { method: "POST", body: { properties: { title } } }) as { spreadsheetId?: string };
     if (shareWithEmail && sheet.spreadsheetId) {
       await googleRequest(`https://www.googleapis.com/drive/v3/files/${enc(sheet.spreadsheetId)}/permissions`, {

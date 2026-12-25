@@ -17,7 +17,10 @@ One production-oriented MCP server for the full Google Apps Script lifecycle plu
 2. Call `auth_setup`. It searches environment variables, `GOOGLE_OAUTH_CLIENT_JSON`, the private config directory, project-root credential files and the newest `client_secret_*.json` in Downloads.
 3. If no Desktop OAuth client exists, the server opens Google Auth Platform's Clients page. Google does not expose a general public API that can create a Desktop OAuth client, so this one console action cannot be safely automated.
 4. Create a **Desktop app** client and download its JSON. No path is normally needed because Downloads is auto-detected.
-5. Call `auth_login`. The system browser opens immediately; the server uses PKCE and receives the callback on a random `127.0.0.1` port.
+5. Call `auth_login`. The system browser opens immediately; the server uses PKCE and receives the callback on a random `127.0.0.1` port. The default profile is now `workspace-read`; explicitly select `apps-script` or `workspace-full` for operations that require write scopes.
+
+A supplied access token takes precedence over all other credentials. An explicitly configured refresh token is used in memory and never overwrites stored tokens. Interactive login is refused while environment credentials are active. Stored tokens must match the configured OAuth client ID; existing token files from older versions require one interactive login to establish that binding. A new login must receive its own refresh token, never inherit an old account's refresh token. Refresh requests are coalesced within a process and serialized against setup/login/logout. The config directory is for **one server process and one account**; do not share it between concurrent independent processes. Google OAuth consent and scope enforcement remain external to this server.
+
 
 Tokens and imported client configuration are stored under `~/.config/unified-appscript-mcp/` with owner-only permissions.
 
@@ -62,11 +65,11 @@ claude mcp add --transport stdio --scope user unified-appscript -- node /absolut
 
 - Google API calls use HTTPS and an explicit host allowlist.
 - OAuth state and PKCE protect the local authorization flow.
-- Secrets never appear in tool responses.
+- Token endpoint and Google API errors omit upstream response bodies; successful responses may contain sensitive Workspace records.
 - Credential files use mode `0600`; their directory uses `0700`.
 - Project writes preserve unmentioned files by default and refuse to lose `appsscript.json`.
 - Writes are not automatically retried, preventing duplicate versions, deployments or executions.
-- Tools annotated destructive (including Apps Script publish/update, Gmail send/trash, Drive sharing, and Sheets/Docs destructive edits) require explicit `confirm: true`, in addition to the client's approval UI. This is a server-side input guard, not proof of human authorization. Raw REST non-GET operations require the same confirmation. Existing clients must add the new parameter to their calls. API redirects and nonstandard ports are refused; HTTP error messages omit response bodies.
+- Tools annotated destructive (including Apps Script publish/update, Gmail send/trash, Drive sharing, and Sheets/Docs destructive edits) require explicit `confirm: true`, in addition to the client's approval UI. This is a server-side input guard, not proof of human authorization. Raw REST non-GET operations require the same confirmation. Existing clients must add the new parameter to their calls. API redirects and nonstandard ports are refused; HTTP error messages omit response bodies. Sheets creation with sharing and Calendar creation with guests require confirmation before any API request. Successful responses and total paginated item payloads are limited to 8 MiB; a repeated pagination token is rejected. Narrow list requests rather than expecting unlimited result sets.
 
 ## Validation
 
@@ -74,7 +77,7 @@ claude mcp add --transport stdio --scope user unified-appscript -- node /absolut
 npm run check
 ```
 
-Run locally with Node.js 20+ using the committed npm lockfile. GitHub-hosted CI is not currently configured; this is a reproducible local gate, not evidence of hosted CI success. The regression tests use an in-memory MCP transport and synthetic mocked network data; they do not call Google or use real credentials. Before release, run the same gate on supported Node versions and validate OAuth consent, scopes, account isolation and deployment rollback in a dedicated test Google Workspace.
+Run locally with Node.js 22.12+ using the committed npm lockfile. GitHub-hosted CI is not currently configured; this is a reproducible local gate, not evidence of hosted CI success. The regression tests use an in-memory MCP transport, a subprocess stdio smoke test and synthetic mocked network data; they do not call Google or use real credentials. Before release, run the same gate on supported Node versions and validate OAuth consent, scopes, account isolation and deployment rollback in a dedicated test Google Workspace.
 
 ## Research
 

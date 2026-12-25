@@ -50,7 +50,7 @@ export function registerCalendarTools(server: McpServer): void {
   ));
 
   server.registerTool("calendar_create_event", {
-    description: "Create a new Google Calendar event.",
+    description: "Create a new Google Calendar event. Adding attendees requires explicit confirm=true.",
     inputSchema: {
       calendarId: calId,
       summary: z.string().min(1).describe("Event title."),
@@ -59,11 +59,13 @@ export function registerCalendarTools(server: McpServer): void {
       description: z.string().optional().describe("Event description / body text."),
       location: z.string().optional().describe("Event location string."),
       attendees: z.array(z.string().email()).optional().describe("List of attendee email addresses."),
+      confirm: z.boolean().default(false).describe("Required when adding attendees."),
       allDay: z.boolean().optional().describe("If true, start/end are treated as dates (YYYY-MM-DD) rather than datetimes."),
       conferenceType: z.enum(["hangoutsMeet"]).optional().describe("Add a Google Meet link to the event."),
     },
     annotations: w,
-  }, wrap(async ({ calendarId, summary, start, end, description, location, attendees, allDay, conferenceType }) => {
+  }, wrap(async ({ calendarId, summary, start, end, description, location, attendees, allDay, conferenceType, confirm }) => {
+    if (attendees?.length && !confirm) throw new Error("Inviting calendar attendees requires confirm=true.");
     const timeField = allDay ? "date" : "dateTime";
     const body: Record<string, unknown> = {
       summary,

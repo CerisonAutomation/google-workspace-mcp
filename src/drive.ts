@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { googleRequest, paginated } from "./google.js";
+import { driveQueryLiteral, googleRequest, paginated } from "./google.js";
 
 const enc = encodeURIComponent;
 const BASE = "https://www.googleapis.com/drive/v3/files";
@@ -28,9 +28,9 @@ export function registerDriveTools(server: McpServer): void {
     annotations: r,
   }, wrap(async ({ query, folderId, nameContains, mimeType, pageSize, maxPages }) => {
     const clauses: string[] = ["trashed=false"];
-    if (folderId) clauses.push(`'${folderId}' in parents`);
-    if (nameContains) clauses.push(`name contains '${nameContains.replace(/'/g, "\\'")}'`);
-    if (mimeType) clauses.push(`mimeType='${mimeType}'`);
+    if (folderId) clauses.push(`${driveQueryLiteral(folderId)} in parents`);
+    if (nameContains) clauses.push(`name contains ${driveQueryLiteral(nameContains)}`);
+    if (mimeType) clauses.push(`mimeType=${driveQueryLiteral(mimeType)}`);
     const q = query ?? clauses.join(" and ");
     return paginated(BASE, "files", { q, fields: `nextPageToken,files(${FIELDS})`, orderBy: "modifiedTime desc", pageSize, ...allDrives }, maxPages);
   }));

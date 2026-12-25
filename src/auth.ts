@@ -51,15 +51,17 @@ export const SCOPE_PROFILES = {
 
 export type ScopeProfile = keyof typeof SCOPE_PROFILES;
 export interface OAuthClient { client_id: string; client_secret?: string; project_id?: string; source?: string }
-interface StoredToken { access_token: string; refresh_token?: string; expires_at: number; scope?: string; token_type?: string; email?: string }
+interface StoredToken { client_id?: string; access_token: string; refresh_token?: string; expires_at: number; scope?: string; token_type?: string; email?: string }
 
 async function exists(path: string): Promise<boolean> { try { await stat(path); return true; } catch { return false; } }
 async function atomicJson(path: string, data: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const temp = `${path}.${process.pid}.tmp`;
-  await writeFile(temp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-  await chmod(temp, 0o600);
-  await rename(temp, path);
+  const temp = `${path}.${process.pid}.${randomBytes(12).toString("hex")}.tmp`;
+  try {
+    await writeFile(temp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    await chmod(temp, 0o600);
+    await rename(temp, path);
+  } finally { await rm(temp, { force: true }); }
 }
 
 export function parseOAuthClient(raw: unknown, source = "unknown"): OAuthClient {
@@ -89,13 +91,20 @@ async function newestDownloadedClient(): Promise<string | undefined> {
 }
 
 export async function detectOAuthClient(explicitPath?: string): Promise<OAuthClient | undefined> {
+  if (explicitPath && process.env.GOOGLE_OAUTH_CLIENT_ID) throw new Error("Explicit OAuth client file conflicts with environment client ID.");
   if (process.env.GOOGLE_OAUTH_CLIENT_ID) return {
     client_id: process.env.GOOGLE_OAUTH_CLIENT_ID,
     client_secret: process.env.GOOGLE_OAUTH_CLIENT_SECRET,
     project_id: process.env.GOOGLE_CLOUD_PROJECT,
     source: "environment"
   };
-  const candidates = [explicitPath, process.env.GOOGLE_OAUTH_CLIENT_JSON, CLIENT_FILE, resolve("credentials.json"), resolve("oauth-config.json"), await newestDownloadedClient()].filter((value): value is string => Boolean(value));
+  const specifiedPath = explicitPath ?? process.env.GOOGLE_OAUTH_CLIENT_JSON;
+  if (specifiedPath) {
+    const client = await clientFromFile(specifiedPath);
+    if (!client) throw new Error("Explicit Google OAuth client file is missing or invalid.");
+    return client;
+  }
+  const candidates = [CLIENT_FILE, resolve("credentials.json"), resolve("oauth-config.json"), await newestDownloadedClient()].filter((value): value is string => Boolean(value));
   for (const path of [...new Set(candidates)]) {
     if (await exists(path)) {
       const client = await clientFromFile(path);
@@ -114,6 +123,10 @@ function detectGcloudProject(): string | undefined {
 }
 
 export async function setupOAuth(options: { clientFile?: string; openBrowser?: boolean } = {}): Promise<Record<string, unknown>> {
+  return changeCredentials(() => setupOAuthInternal(options));
+}
+
+async function setupOAuthInternal(options: { clientFile?: string; openBrowser?: boolean }): Promise<Record<string, unknown>> {
   const client = await detectOAuthClient(options.clientFile);
   if (client) {
     if (client.source !== "environment" && client.source !== CLIENT_FILE) await atomicJson(CLIENT_FILE, client);
@@ -130,28 +143,77 @@ export async function setupOAuth(options: { clientFile?: string; openBrowser?: b
 }
 
 async function loadToken(): Promise<StoredToken | undefined> {
-  if (process.env.GOOGLE_ACCESS_TOKEN) return { access_token: process.env.GOOGLE_ACCESS_TOKEN, expires_at: Date.now() + 300_000 };
   try { return JSON.parse(await readFile(TOKEN_FILE, "utf8")) as StoredToken; } catch { return undefined; }
 }
 
-async function refresh(client: OAuthClient, refreshToken: string): Promise<StoredToken> {
+async function refresh(client: OAuthClient, refreshToken: string, previous?: StoredToken): Promise<StoredToken> {
   const body = new URLSearchParams({ client_id: client.client_id, refresh_token: refreshToken, grant_type: "refresh_token" });
   if (client.client_secret) body.set("client_secret", client.client_secret);
   const response = await fetch(TOKEN_URL, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body, redirect: "error", signal: AbortSignal.timeout(30_000) });
-  const data = await response.json() as Record<string, unknown>;
-  if (!response.ok || typeof data.access_token !== "string") throw new Error(`OAuth refresh failed (HTTP ${response.status}).`);
-  const token: StoredToken = { access_token: data.access_token, refresh_token: refreshToken, expires_at: Date.now() + Number(data.expires_in ?? 3600) * 1000, scope: typeof data.scope === "string" ? data.scope : undefined, token_type: typeof data.token_type === "string" ? data.token_type : "Bearer" };
-  await atomicJson(TOKEN_FILE, token);
-  return token;
+  if (!response.ok) throw new Error(`OAuth refresh failed (HTTP ${response.status}).`);
+  const data = await response.json().catch(() => { throw new Error("OAuth refresh returned invalid JSON."); }) as Record<string, unknown>;
+  return parseTokenResponse(data, client.client_id, previous, refreshToken);
 }
 
+// A refresh token is only inherited when refreshing that same credential, never during a new login.
+export function parseTokenResponse(data: Record<string, unknown>, clientId: string, previous?: StoredToken, refreshToken?: string): StoredToken {
+  const expiry = data.expires_in ?? 3600;
+  if (typeof data.access_token !== "string" || !data.access_token ||
+      typeof expiry !== "number" || !Number.isFinite(expiry) || expiry <= 0 ||
+      (data.token_type !== undefined && String(data.token_type).toLowerCase() !== "bearer")) {
+    throw new Error("OAuth response contains invalid token metadata.");
+  }
+  return {
+    client_id: clientId,
+    access_token: data.access_token,
+    refresh_token: typeof data.refresh_token === "string" && data.refresh_token ? data.refresh_token : refreshToken,
+    expires_at: Date.now() + expiry * 1000,
+    scope: typeof data.scope === "string" ? data.scope : previous?.scope,
+    token_type: "Bearer",
+    email: previous?.email
+  };
+}
+
+// A single server process owns one credential session. Do not refresh while it is being changed.
+let activeRefresh: Promise<string> | undefined;
+let changingCredentials = false;
+let environmentToken: { clientId: string; refreshToken: string; token: StoredToken } | undefined;
+
 export async function getAccessToken(): Promise<string> {
-  const stored = await loadToken();
-  if (stored?.access_token && stored.expires_at > Date.now() + 60_000) return stored.access_token;
-  const refreshToken = process.env.GOOGLE_REFRESH_TOKEN ?? stored?.refresh_token;
-  const client = await detectOAuthClient();
-  if (!client || !refreshToken) throw new Error("Google OAuth is not connected. Run auth_setup, then auth_login.");
-  return (await refresh(client, refreshToken)).access_token;
+  if (changingCredentials) throw new Error("Google authorization is changing; retry after login/logout completes.");
+  if (process.env.GOOGLE_ACCESS_TOKEN) return process.env.GOOGLE_ACCESS_TOKEN;
+  if (activeRefresh) return activeRefresh;
+  activeRefresh = (async () => {
+    const client = await detectOAuthClient();
+    const explicitRefresh = process.env.GOOGLE_REFRESH_TOKEN;
+    if (!client) throw new Error("Google OAuth client is not configured. Run auth_setup, then auth_login.");
+    if (explicitRefresh) {
+      const cached = environmentToken;
+      if (cached?.clientId === client.client_id && cached.refreshToken === explicitRefresh &&
+          cached.token.expires_at > Date.now() + 60_000) return cached.token.access_token;
+      const token = await refresh(client, explicitRefresh);
+      environmentToken = { clientId: client.client_id, refreshToken: explicitRefresh, token };
+      return token.access_token;
+    }
+    const stored = await loadToken();
+    if (stored?.client_id !== client.client_id) throw new Error("Stored Google credentials are missing or belong to a different OAuth client. Run auth_login.");
+    if (stored.access_token && Number.isFinite(stored.expires_at) && stored.expires_at > Date.now() + 60_000) return stored.access_token;
+    if (!stored.refresh_token) throw new Error("Google OAuth refresh token is missing. Run auth_login.");
+    const token = await refresh(client, stored.refresh_token, stored);
+    await atomicJson(TOKEN_FILE, token);
+    return token.access_token;
+  })();
+  try { return await activeRefresh; } finally { activeRefresh = undefined; }
+}
+
+async function changeCredentials<T>(operation: () => Promise<T>): Promise<T> {
+  if (changingCredentials) throw new Error("Another Google authorization change is already in progress.");
+  changingCredentials = true;
+  try {
+    await activeRefresh?.catch(() => {});
+    environmentToken = undefined;
+    return await operation();
+  } finally { changingCredentials = false; }
 }
 
 function pkce(): { verifier: string; challenge: string } {
@@ -167,9 +229,14 @@ async function accountEmail(token: string): Promise<string | undefined> {
   } catch { return undefined; }
 }
 
-export async function login(profile: ScopeProfile = "apps-script", timeoutSeconds = 180): Promise<Record<string, unknown>> {
+export async function login(profile: ScopeProfile = "workspace-read", timeoutSeconds = 180): Promise<Record<string, unknown>> {
+  if (process.env.GOOGLE_ACCESS_TOKEN || process.env.GOOGLE_REFRESH_TOKEN) throw new Error("Environment credentials are active. Remove them before interactive login.");
+  return changeCredentials(() => loginInteractive(profile, timeoutSeconds));
+}
+
+async function loginInteractive(profile: ScopeProfile, timeoutSeconds: number): Promise<Record<string, unknown>> {
   const client = await detectOAuthClient();
-  if (!client) return setupOAuth({ openBrowser: true });
+  if (!client) return setupOAuthInternal({ openBrowser: true });
   if (client.source !== "environment" && client.source !== CLIENT_FILE) await atomicJson(CLIENT_FILE, client);
   const { verifier, challenge } = pkce();
   const state = randomBytes(24).toString("base64url");
@@ -179,7 +246,7 @@ export async function login(profile: ScopeProfile = "apps-script", timeoutSecond
   if (!address || typeof address === "string") throw new Error("Could not allocate OAuth callback port.");
   const redirectUri = `http://127.0.0.1:${address.port}/oauth2/callback`;
   const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
-  authUrl.search = new URLSearchParams({ client_id: client.client_id, redirect_uri: redirectUri, response_type: "code", scope: [...SCOPE_PROFILES[profile]].join(" "), access_type: "offline", prompt: "consent", include_granted_scopes: "true", state, code_challenge: challenge, code_challenge_method: "S256" }).toString();
+  authUrl.search = new URLSearchParams({ client_id: client.client_id, redirect_uri: redirectUri, response_type: "code", scope: [...SCOPE_PROFILES[profile]].join(" "), access_type: "offline", prompt: "consent", include_granted_scopes: "false", state, code_challenge: challenge, code_challenge_method: "S256" }).toString();
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const codePromise = new Promise<string>((resolveCode, reject) => {
@@ -208,10 +275,11 @@ export async function login(profile: ScopeProfile = "apps-script", timeoutSecond
     const body = new URLSearchParams({ client_id: client.client_id, code, code_verifier: verifier, grant_type: "authorization_code", redirect_uri: redirectUri });
     if (client.client_secret) body.set("client_secret", client.client_secret);
     const response = await fetch(TOKEN_URL, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body, redirect: "error", signal: AbortSignal.timeout(30_000) });
-    const data = await response.json() as Record<string, unknown>;
-    if (!response.ok || typeof data.access_token !== "string") throw new Error(`OAuth exchange failed (HTTP ${response.status}).`);
-    const previous = await loadToken();
-    const token: StoredToken = { access_token: data.access_token, refresh_token: typeof data.refresh_token === "string" ? data.refresh_token : previous?.refresh_token, expires_at: Date.now() + Number(data.expires_in ?? 3600) * 1000, scope: typeof data.scope === "string" ? data.scope : undefined, token_type: typeof data.token_type === "string" ? data.token_type : "Bearer", email: await accountEmail(data.access_token) };
+    if (!response.ok) throw new Error(`OAuth exchange failed (HTTP ${response.status}).`);
+    const data = await response.json().catch(() => { throw new Error("OAuth exchange returned invalid JSON."); }) as Record<string, unknown>;
+    const token = parseTokenResponse(data, client.client_id);
+    if (!token.refresh_token) throw new Error("Google did not issue a refresh token. Existing credentials were not replaced. Revoke the application's consent in Google Account settings and try again.");
+    token.email = await accountEmail(token.access_token);
     await atomicJson(TOKEN_FILE, token);
     return { connected: true, email: token.email, profile, scopes: token.scope?.split(" "), credentialFile: TOKEN_FILE };
   } finally { clearTimeout(timer); server.close(); server.closeAllConnections(); }
@@ -220,22 +288,32 @@ export async function login(profile: ScopeProfile = "apps-script", timeoutSecond
 export async function authStatus(): Promise<Record<string, unknown>> {
   const client = await detectOAuthClient();
   const token = await loadToken();
+  const env = !!(process.env.GOOGLE_ACCESS_TOKEN || process.env.GOOGLE_REFRESH_TOKEN);
   let valid = false;
-  let email = token?.email;
-  if (client && (token?.access_token || token?.refresh_token || process.env.GOOGLE_REFRESH_TOKEN)) {
-    try { const access = await getAccessToken(); valid = true; email ??= await accountEmail(access); } catch { valid = false; }
+  let email: string | undefined;
+  if (env || (client && token)) {
+    try { email = await accountEmail(await getAccessToken()); valid = Boolean(email); } catch { valid = false; }
   }
-  return { clientDetected: Boolean(client), clientSource: client?.source, projectId: client?.project_id, tokenDetected: Boolean(token || process.env.GOOGLE_REFRESH_TOKEN), valid, email };
+  return { clientDetected: Boolean(client), clientSource: client?.source, projectId: client?.project_id, tokenDetected: Boolean(env || token), valid, email };
 }
 
 export async function logout(): Promise<Record<string, unknown>> {
-  const token = await loadToken();
-  const revocable = token?.refresh_token ?? token?.access_token;
-  if (revocable && !process.env.GOOGLE_ACCESS_TOKEN && !process.env.GOOGLE_REFRESH_TOKEN) {
-    try { await fetch(REVOKE_URL, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token: revocable }), redirect: "error", signal: AbortSignal.timeout(15_000) }); } catch { /* local deletion still proceeds */ }
-  }
-  await rm(TOKEN_FILE, { force: true });
-  return { disconnected: true, note: process.env.GOOGLE_ACCESS_TOKEN || process.env.GOOGLE_REFRESH_TOKEN ? "Environment credentials remain active until removed from the MCP configuration." : undefined };
+  return changeCredentials(async () => {
+    if (process.env.GOOGLE_ACCESS_TOKEN || process.env.GOOGLE_REFRESH_TOKEN) {
+      return { disconnected: false, localCredentialsRemoved: false, revoked: false, note: "Environment credentials remain active. Remove them from the MCP configuration before logging out; unrelated stored credentials were not changed." };
+    }
+    const token = await loadToken();
+    const revocable = token?.refresh_token ?? token?.access_token;
+    let revoked = false;
+    if (revocable) {
+      try {
+        const response = await fetch(REVOKE_URL, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token: revocable }), redirect: "error", signal: AbortSignal.timeout(15_000) });
+        revoked = response.ok;
+      } catch { /* local deletion still proceeds */ }
+    }
+    await rm(TOKEN_FILE, { force: true });
+    return { disconnected: true, localCredentialsRemoved: true, revoked, note: revocable && !revoked ? "Remote revocation was not confirmed; revoke the application in Google Account settings." : undefined };
+  });
 }
 
 export function safeClientLabel(client?: OAuthClient): string | undefined { return client?.source ? basename(client.source) : undefined; }

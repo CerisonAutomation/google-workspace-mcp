@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import open from "open";
 import { authStatus, login, logout, setupOAuth, SCOPE_PROFILES } from "./auth.js";
-import { googleRequest, paginated, scriptUrl } from "./google.js";
+import { driveQueryLiteral, googleRequest, paginated, scriptUrl } from "./google.js";
 import { registerSheetsTools } from "./sheets.js";
 import { registerGmailTools } from "./gmail.js";
 import { registerDriveTools } from "./drive.js";
@@ -36,8 +36,8 @@ export function registerTools(server: McpServer): void {
     description: "Open the system browser, run Google OAuth with PKCE and a one-shot loopback callback, then store owner-only refresh credentials.",
     inputSchema: {
       profile: z.enum(Object.keys(SCOPE_PROFILES) as [keyof typeof SCOPE_PROFILES, ...(keyof typeof SCOPE_PROFILES)[]])
-        .default("workspace-full")
-        .describe("Scope profile. Use 'workspace-full' to enable all tools; 'apps-script' for script-only access."),
+        .default("workspace-read")
+        .describe("Defaults to read-only Workspace access. Choose 'workspace-full' explicitly for writes."),
       timeoutSeconds: z.number().int().min(30).max(600).default(180),
     },
     annotations: write,
@@ -55,8 +55,8 @@ export function registerTools(server: McpServer): void {
     inputSchema: {
       clientFile: z.string().optional().describe("Path to a client_secret JSON file. Auto-detected from Downloads if omitted."),
       profile: z.enum(Object.keys(SCOPE_PROFILES) as [keyof typeof SCOPE_PROFILES, ...(keyof typeof SCOPE_PROFILES)[]])
-        .default("workspace-full")
-        .describe("Scope profile. 'workspace-full' enables all Sheets, Gmail, Drive, Docs and Calendar tools."),
+        .default("workspace-read")
+        .describe("Defaults to read-only Workspace access. Choose 'workspace-full' explicitly for writes."),
       timeoutSeconds: z.number().int().min(30).max(600).default(180),
     },
     annotations: write,
@@ -248,7 +248,7 @@ export function registerTools(server: McpServer): void {
     annotations: readOnly,
   }, wrap(async ({ nameContains, pageSize, maxPages }) => {
     const clauses = ["mimeType='application/vnd.google-apps.script'", "trashed=false"];
-    if (nameContains) clauses.push(`name contains '${nameContains.replace(/'/g, "\\'")}'`);
+    if (nameContains) clauses.push(`name contains ${driveQueryLiteral(nameContains)}`);
     return paginated("https://www.googleapis.com/drive/v3/files", "files", {
       q: clauses.join(" and "),
       pageSize,
@@ -276,7 +276,7 @@ export function registerTools(server: McpServer): void {
     inputSchema: {
       url: z.string().url(),
       method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]).default("GET"),
-      query: z.record(z.union([z.string(), z.number(), z.boolean()])).optional(),
+      query: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
       body: z.unknown().optional(),
       confirm: z.boolean().default(false),
     },
