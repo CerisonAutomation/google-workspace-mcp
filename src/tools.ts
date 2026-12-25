@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import open from "open";
 import { authStatus, login, logout, setupOAuth, SCOPE_PROFILES } from "./auth.js";
-import { driveQueryLiteral, googleRequest, paginated, scriptUrl } from "./google.js";
+import { GoogleApiError, driveQueryLiteral, googleRequest, paginated, scriptUrl } from "./google.js";
 import { registerSheetsTools } from "./sheets.js";
 import { registerGmailTools } from "./gmail.js";
 import { registerDriveTools } from "./drive.js";
@@ -214,10 +214,39 @@ export function registerTools(server: McpServer): void {
 
   // ── Apps Script: runtime ───────────────────────────────────────────────────
   server.registerTool("apps_script_run_function", {
-    description: "Execute a function through an API-executable deployment. The function may cause real external side effects. Requires confirm=true.",
-    inputSchema: { scriptId: z.string().min(1), functionName: z.string().min(1), parameters: z.array(z.unknown()).default([]), devMode: z.boolean().default(false), confirm: z.literal(true) },
+    description: "Execute a function through an API-executable deployment. Use its deployment ID, not the project script ID. The function may cause real external side effects. Requires confirm=true.",
+    inputSchema: { deploymentId: z.string().min(1).describe("API-executable deployment ID from Manage deployments."), functionName: z.string().min(1), parameters: z.array(z.unknown()).default([]), devMode: z.boolean().default(false), confirm: z.literal(true) },
     annotations: destructive,
-  }, wrap(async ({ scriptId, functionName, parameters, devMode }) => googleRequest(`https://script.googleapis.com/v1/scripts/${encodeURIComponent(scriptId)}:run`, { method: "POST", body: { function: functionName, parameters, devMode } })));
+  }, wrap(async ({ deploymentId, functionName, parameters, devMode }) => {
+    let operation: unknown;
+    try {
+      operation = await googleRequest(`https://script.googleapis.com/v1/scripts/${encodeURIComponent(deploymentId)}:run`, { method: "POST", body: { function: functionName, parameters, devMode } });
+    } catch (error) {
+      // A transport timeout does not cancel the remote function. Treat it as
+      // uncertain rather than telling an agent it is safe to repeat the write.
+      if ((error instanceof GoogleApiError && error.status >= 500) ||
+          (error instanceof Error && ["AbortError", "TimeoutError", "TypeError"].includes(error.name))) {
+        throw new Error("Apps Script execution outcome is unconfirmed. Check execution history before retrying.");
+      }
+      throw error;
+    }
+    if (typeof operation !== "object" || operation === null || Array.isArray(operation)) {
+      throw new Error("Unrecognized Apps Script execution response. Check execution history before retrying.");
+    }
+    const result = operation as { done?: unknown; error?: unknown; response?: unknown };
+    if (result.error !== undefined && result.error !== null) {
+      // Google can return HTTP 200 even when the script throws. Do not copy
+      // exception text or stack frames into the MCP error, which may contain data.
+      throw new Error("Apps Script execution failed. Check execution history before retrying.");
+    }
+    if (result.done !== true) {
+      throw new Error("Apps Script execution completion is unconfirmed. Check execution history before retrying.");
+    }
+    if (typeof result.response !== "object" || result.response === null || Array.isArray(result.response)) {
+      throw new Error("Apps Script execution returned no recognized result. Check execution history before retrying.");
+    }
+    return operation;
+  }));
 
   server.registerTool("apps_script_list_processes", {
     description: "List the authenticated user's Apps Script executions with optional filters.",

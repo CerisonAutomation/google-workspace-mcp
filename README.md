@@ -4,7 +4,7 @@ One production-oriented MCP server for the full Google Apps Script lifecycle plu
 
 ## What it combines
 
-- Apps Script project creation, metadata, HEAD content, merge-safe updates, immutable versions, deployments, rollback, execution, process history and metrics.
+- Apps Script project creation, metadata, HEAD content, merge-safe updates, immutable versions, deployments, rollback, execution, process history and metrics. `apps_script_run_function` takes an API-executable `deploymentId` (not a project `scriptId`) and requires a completed, successful operation response.
 - Drive-based Apps Script project discovery, which fills the Apps Script API's project-listing gap.
 - Google Workspace coverage through a guarded REST gateway for Sheets, Docs, Drive, Gmail, Calendar, Tasks, Forms and Slides.
 - Automatic OAuth discovery, browser launch, PKCE, one-shot loopback callback, secure token refresh and revocation.
@@ -68,8 +68,8 @@ claude mcp add --transport stdio --scope user unified-appscript -- node /absolut
 - Token endpoint and Google API errors omit upstream response bodies; successful responses may contain sensitive Workspace records.
 - Credential files use mode `0600`; their directory uses `0700`.
 - Project writes preserve unmentioned files by default and refuse to lose `appsscript.json`.
-- Writes are not automatically retried, preventing duplicate versions, deployments or executions.
-- Tools annotated destructive (including Apps Script publish/update, Gmail send/trash, Drive sharing, and Sheets/Docs destructive edits) require explicit `confirm: true`, in addition to the client's approval UI. This is a server-side input guard, not proof of human authorization. Raw REST non-GET operations require the same confirmation. Existing clients must add the new parameter to their calls. API redirects and nonstandard ports are refused; HTTP error messages omit response bodies. Sheets creation with sharing and Calendar creation with guests require confirmation before any API request. Successful responses and total paginated item payloads are limited to 8 MiB; a repeated pagination token is rejected. Narrow list requests rather than expecting unlimited result sets.
+- Writes are not automatically retried, avoiding automatic duplicate versions, deployments or executions. Timeouts and incomplete execution responses require reconciliation against Google execution history; avoid replaying an unconfirmed write.
+- Tools annotated destructive (including Apps Script publish/update, Gmail send/trash, Drive sharing, and Sheets/Docs destructive edits) require explicit `confirm: true`, in addition to the client's approval UI. This is a server-side input guard, not proof of human authorization. Raw REST non-GET operations require the same confirmation. Existing clients must add the new parameter to their calls. Drive sharing supports user email permissions only; ownership transfer is deliberately unsupported by the dedicated tool. API redirects and nonstandard ports are refused; HTTP error messages omit response bodies. Sheets creation with sharing and Calendar creation with guests require confirmation before any API request. Successful responses and total paginated item payloads are limited to 8 MiB; a repeated pagination token is rejected. Narrow list requests rather than expecting unlimited result sets.
 
 ## Validation
 

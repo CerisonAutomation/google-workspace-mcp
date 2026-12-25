@@ -23,7 +23,13 @@ npm ci --ignore-scripts
 npm run check
 ```
 
-On both Node versions: clean lockfile install, type checking, build, and all 10 offline tests passed. No Google API request, real credential, email delivery, calendar update, sharing, or deployment took place.
+At commit `613560fd`, both Node versions passed a clean lockfile install, type checking, build, and all 10 offline tests. The follow-up API contract fix was verified in a fresh checkout on Node 24.24.0: clean lockfile install, type checking, build and **13/13 offline tests** passed, including three new in-memory MCP scenarios. No Google API request, real credential, email delivery, calendar update, sharing, or deployment took place. The follow-up changes have not yet been rerun on Node 22.
+
+## Follow-up API contract corrections
+
+- Apps Script's current [scripts.run contract](https://developers.google.com/apps-script/api/reference/rest/v1/scripts/run) takes an API-executable deployment ID. The tool now requires `deploymentId` and distinguishes unsuccessful, incomplete, malformed and ambiguous transport outcomes from a completed execution. It does not expose upstream execution exception text or retry uncertain writes.
+- Drive's [permissions.create contract](https://developers.google.com/workspace/drive/api/reference/rest/v3/permissions/create) requires explicit ownership-transfer acknowledgement and notifications. The dedicated sharing tool now rejects the unsupported `owner` role; it only creates email-addressed user permissions with explicit confirmation. Shared-drive listing flags are not passed to non-list methods.
+- These checks exercise the actual MCP tools with mocked responses, not remote Google behavior.
 
 ## Release gates still open
 

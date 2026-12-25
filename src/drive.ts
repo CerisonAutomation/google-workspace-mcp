@@ -12,7 +12,7 @@ const w = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, 
 const d = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 
 const FIELDS = "id,name,mimeType,modifiedTime,createdTime,size,owners,webViewLink,parents,trashed";
-const allDrives = { supportsAllDrives: true, includeItemsFromAllDrives: true };
+const allDrives = { supportsAllDrives: true };
 
 export function registerDriveTools(server: McpServer): void {
   server.registerTool("drive_list_files", {
@@ -32,7 +32,7 @@ export function registerDriveTools(server: McpServer): void {
     if (nameContains) clauses.push(`name contains ${driveQueryLiteral(nameContains)}`);
     if (mimeType) clauses.push(`mimeType=${driveQueryLiteral(mimeType)}`);
     const q = query ?? clauses.join(" and ");
-    return paginated(BASE, "files", { q, fields: `nextPageToken,files(${FIELDS})`, orderBy: "modifiedTime desc", pageSize, ...allDrives }, maxPages);
+    return paginated(BASE, "files", { q, fields: `nextPageToken,files(${FIELDS})`, orderBy: "modifiedTime desc", pageSize, includeItemsFromAllDrives: true, ...allDrives }, maxPages);
   }));
 
   server.registerTool("drive_get_file", {
@@ -103,12 +103,12 @@ export function registerDriveTools(server: McpServer): void {
   }));
 
   server.registerTool("drive_share_file", {
-    description: "Share a Drive file with a user, group, or domain. Requires explicit confirm=true.",
+    description: "Share a Drive file with a user by email. Ownership transfer is not supported. Requires explicit confirm=true.",
     inputSchema: {
       confirm: z.literal(true),
       fileId: z.string().min(1).describe("Drive file ID."),
       emailAddress: z.string().email().describe("Email address to share with."),
-      role: z.enum(["reader", "commenter", "writer", "fileOrganizer", "organizer", "owner"]).default("reader").describe("Permission role."),
+      role: z.enum(["reader", "commenter", "writer", "fileOrganizer", "organizer"]).default("reader").describe("Permission role."),
       sendNotificationEmail: z.boolean().default(false).describe("Whether Google sends a sharing notification email."),
     },
     annotations: d,
