@@ -1,12 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { googleRequest } from "./google.js";
+import { resourceId, wrapGoogleTool as wrap } from "./tool-result.js";
 
 const enc = encodeURIComponent;
 const BASE = "https://docs.googleapis.com/v1/documents";
-const text = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
-const failure = (error: unknown) => ({ isError: true, content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }] });
-const wrap = <T extends Record<string, unknown>>(fn: (args: T) => Promise<unknown>) => async (args: T) => { try { return text(await fn(args)); } catch (e) { return failure(e); } };
 const r = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const w = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const d = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
@@ -37,12 +35,20 @@ export function registerDocsTools(server: McpServer): void {
     },
     annotations: w,
   }, wrap(async ({ title, content }) => {
-    const doc = await googleRequest(BASE, { method: "POST", body: { title } }) as { documentId?: string; title?: string };
-    if (content && doc.documentId) {
-      await googleRequest(`${BASE}/${enc(doc.documentId!)}:batchUpdate`, {
-        method: "POST",
-        body: { requests: [{ insertText: { location: { index: 1 }, text: content } }] },
-      });
+    let doc: { documentId?: string; title?: string };
+    try { doc = await googleRequest(BASE, { method: "POST", body: { title } }) as typeof doc; }
+    catch { throw new Error("Document creation outcome is unconfirmed. Check Drive before retrying."); }
+    const documentId = resourceId(doc?.documentId);
+    if (!documentId) throw new Error("Document creation outcome is unconfirmed: Google did not return a document ID. Check Drive before retrying.");
+    if (content) {
+      try {
+        await googleRequest(`${BASE}/${enc(documentId)}:batchUpdate`, {
+          method: "POST",
+          body: { requests: [{ insertText: { location: { index: 1 }, text: content } }] },
+        });
+      } catch {
+        throw new Error(`Document ${documentId} was created, but initial text insertion is unconfirmed. Inspect this document before retrying; do not create another.`);
+      }
     }
     return doc;
   }));

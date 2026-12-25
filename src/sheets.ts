@@ -1,12 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { driveQueryLiteral, googleRequest } from "./google.js";
+import { resourceId, wrapGoogleTool as wrap } from "./tool-result.js";
 
 const enc = encodeURIComponent;
 const BASE = "https://sheets.googleapis.com/v4/spreadsheets";
-const text = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
-const failure = (error: unknown) => ({ isError: true, content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }] });
-const wrap = <T extends Record<string, unknown>>(fn: (args: T) => Promise<unknown>) => async (args: T) => { try { return text(await fn(args)); } catch (e) { return failure(e); } };
 const r = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const w = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const d = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
@@ -21,12 +19,12 @@ const valuesSchema = z.array(z.array(z.union([z.string(), z.number(), z.boolean(
 export function registerSheetsTools(server: McpServer): void {
   server.registerTool("sheets_list", {
     description: "List Google Spreadsheets visible to the authenticated account. Optional name filter.",
-    inputSchema: { nameContains: z.string().optional().describe("Case-insensitive substring filter on the spreadsheet name.") },
+    inputSchema: { nameContains: z.string().optional().describe("Case-insensitive substring filter on the spreadsheet name."), pageToken: z.string().min(1).optional().describe("Continuation token from an earlier result.") },
     annotations: r,
-  }, wrap(async ({ nameContains }) => {
+  }, wrap(async ({ nameContains, pageToken }) => {
     let q = "mimeType='application/vnd.google-apps.spreadsheet' and trashed=false";
     if (nameContains) q += ` and name contains ${driveQueryLiteral(nameContains)}`;
-    return googleRequest("https://www.googleapis.com/drive/v3/files", { query: { q, pageSize: 100, fields: "files(id,name,modifiedTime,webViewLink)", orderBy: "modifiedTime desc", supportsAllDrives: true, includeItemsFromAllDrives: true } });
+    return googleRequest("https://www.googleapis.com/drive/v3/files", { query: { q, pageSize: 100, pageToken, fields: "nextPageToken,files(id,name,modifiedTime,webViewLink)", orderBy: "modifiedTime desc", supportsAllDrives: true, includeItemsFromAllDrives: true } });
   }));
 
   server.registerTool("sheets_get", {
@@ -89,11 +87,19 @@ export function registerSheetsTools(server: McpServer): void {
     annotations: w,
   }, wrap(async ({ title, shareWithEmail, confirm }) => {
     if (shareWithEmail && !confirm) throw new Error("Sharing a spreadsheet requires confirm=true.");
-    const sheet = await googleRequest(`${BASE}`, { method: "POST", body: { properties: { title } } }) as { spreadsheetId?: string };
-    if (shareWithEmail && sheet.spreadsheetId) {
-      await googleRequest(`https://www.googleapis.com/drive/v3/files/${enc(sheet.spreadsheetId)}/permissions`, {
-        method: "POST", body: { type: "user", role: "writer", emailAddress: shareWithEmail },
-      });
+    let sheet: { spreadsheetId?: string };
+    try { sheet = await googleRequest(BASE, { method: "POST", body: { properties: { title } } }) as typeof sheet; }
+    catch { throw new Error("Spreadsheet creation outcome is unconfirmed. Check Drive before retrying."); }
+    const spreadsheetId = resourceId(sheet?.spreadsheetId);
+    if (!spreadsheetId) throw new Error("Spreadsheet creation outcome is unconfirmed: Google did not return a spreadsheet ID. Check Drive before retrying.");
+    if (shareWithEmail) {
+      try {
+        await googleRequest(`https://www.googleapis.com/drive/v3/files/${enc(spreadsheetId)}/permissions`, {
+          method: "POST", body: { type: "user", role: "writer", emailAddress: shareWithEmail },
+        });
+      } catch {
+        throw new Error(`Spreadsheet ${spreadsheetId} was created, but sharing is unconfirmed. Inspect this spreadsheet's permissions before retrying; do not create another.`);
+      }
     }
     return sheet;
   }));

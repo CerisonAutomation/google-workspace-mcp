@@ -1,12 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { googleRequest } from "./google.js";
+import { MAX_TOOL_RESULT_BYTES, wrapGoogleTool as wrap } from "./tool-result.js";
 
 const BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
 const enc = encodeURIComponent;
-const text = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
-const failure = (error: unknown) => ({ isError: true, content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }] });
-const wrap = <T extends Record<string, unknown>>(fn: (args: T) => Promise<unknown>) => async (args: T) => { try { return text(await fn(args)); } catch (e) { return failure(e); } };
 const r = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const w = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const d = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
@@ -65,17 +63,31 @@ export function registerGmailTools(server: McpServer): void {
     inputSchema: {
       query: z.string().default("").describe("Gmail search query."),
       maxResults: z.number().int().min(1).max(100).default(20).describe("Max number of messages to return."),
+      pageToken: z.string().min(1).optional().describe("Continuation token from an earlier result."),
     },
     annotations: r,
-  }, wrap(async ({ query, maxResults }) => {
-    const list = await googleRequest(`${BASE}/messages`, { query: { q: query, maxResults } }) as { messages?: { id: string }[] };
+  }, wrap(async ({ query, maxResults, pageToken }) => {
+    const list = await googleRequest(`${BASE}/messages`, { query: { q: query, maxResults, pageToken } }) as { messages?: { id: string }[]; nextPageToken?: string; resultSizeEstimate?: number };
     const ids = list.messages ?? [];
-    const items = await Promise.all(ids.map(async ({ id }) => {
-      const m = await googleRequest(`${BASE}/messages/${enc(id)}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`) as { threadId?: string; snippet?: string; payload?: { headers?: { name: string; value: string }[] } };
-      const h = Object.fromEntries((m.payload?.headers ?? []).map((x) => [x.name, x.value]));
-      return { id, threadId: m.threadId ?? "", from: h["From"] ?? "", subject: h["Subject"] ?? "", date: h["Date"] ?? "", snippet: m.snippet ?? "" };
-    }));
-    return { resultCount: items.length, messages: items };
+    if (!Array.isArray(ids) || ids.length > maxResults) throw new Error("Gmail returned an unexpected message list. Narrow the request.");
+    const items: unknown[] = [];
+    let totalBytes = 0;
+    // Keep at most five metadata requests outstanding, not a 100-request burst.
+    for (let offset = 0; offset < ids.length; offset += 5) {
+      // Wait for every sibling before exiting the operation on failure.
+      const batch = await Promise.allSettled(ids.slice(offset, offset + 5).map(async ({ id }) => {
+        const m = await googleRequest(`${BASE}/messages/${enc(id)}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`) as { threadId?: string; snippet?: string; payload?: { headers?: { name: string; value: string }[] } };
+        const h = Object.fromEntries((m.payload?.headers ?? []).map((x) => [x.name.toLowerCase(), x.value]));
+        return { id, threadId: m.threadId ?? "", from: h["from"] ?? "", subject: h["subject"] ?? "", date: h["date"] ?? "", snippet: m.snippet ?? "" };
+      }));
+      for (const result of batch) {
+        if (result.status === "rejected") throw result.reason;
+        totalBytes += Buffer.byteLength(JSON.stringify(result.value), "utf8");
+        if (totalBytes > MAX_TOOL_RESULT_BYTES) throw new Error("Gmail search results exceed 8 MiB. Reduce maxResults.");
+        items.push(result.value);
+      }
+    }
+    return { resultCount: items.length, messages: items, nextPageToken: list.nextPageToken, resultSizeEstimate: list.resultSizeEstimate };
   }));
 
   server.registerTool("gmail_read", {

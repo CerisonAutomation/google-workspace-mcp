@@ -1,12 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { driveQueryLiteral, googleRequest, paginated } from "./google.js";
+import { wrapGoogleTool as wrap } from "./tool-result.js";
 
 const enc = encodeURIComponent;
 const BASE = "https://www.googleapis.com/drive/v3/files";
-const text = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
-const failure = (error: unknown) => ({ isError: true, content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }] });
-const wrap = <T extends Record<string, unknown>>(fn: (args: T) => Promise<unknown>) => async (args: T) => { try { return text(await fn(args)); } catch (e) { return failure(e); } };
 const r = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const w = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const d = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };

@@ -1,8 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createServer } from "node:http";
-import { chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { chmod, lstat, mkdir, open as openFile, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import type { Stats } from "node:fs";
 import { execFileSync } from "node:child_process";
 import open from "open";
 
@@ -54,8 +57,41 @@ export interface OAuthClient { client_id: string; client_secret?: string; projec
 interface StoredToken { client_id?: string; access_token: string; refresh_token?: string; expires_at: number; scope?: string; token_type?: string; email?: string }
 
 async function exists(path: string): Promise<boolean> { try { await stat(path); return true; } catch { return false; } }
+
+function assertPrivateStats(info: Stats, kind: "file" | "directory") {
+  if (kind === "file" ? !info.isFile() : !info.isDirectory()) {
+    throw new Error(`OAuth credential ${kind} must be a regular, non-symlink path.`);
+  }
+  if (process.platform !== "win32" && ((info.mode & 0o077) !== 0 ||
+      (process.getuid && info.uid !== process.getuid()))) {
+    throw new Error(`OAuth credential ${kind} is not owner-private. Review ownership and permissions before retrying.`);
+  }
+}
+
+async function checkPrivatePath(path: string, kind: "file" | "directory"): Promise<boolean> {
+  try {
+    assertPrivateStats(await lstat(path), kind);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function readPrivateJson(path: string): Promise<unknown | undefined> {
+  if (!await checkPrivatePath(APP_CONFIG_DIR, "directory") || !await checkPrivatePath(path, "file")) return undefined;
+  // Validate the opened object as well, and refuse a symlink substitution.
+  const handle = await openFile(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    assertPrivateStats(await handle.stat(), "file");
+    try { return JSON.parse(await handle.readFile("utf8")); } catch { throw new Error("Stored OAuth credential JSON is invalid."); }
+  } finally { await handle.close(); }
+}
+
 async function atomicJson(path: string, data: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await checkPrivatePath(APP_CONFIG_DIR, "directory");
+  await checkPrivatePath(path, "file");
   const temp = `${path}.${process.pid}.${randomBytes(12).toString("hex")}.tmp`;
   try {
     await writeFile(temp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600, flag: "wx" });
@@ -78,6 +114,10 @@ export function parseOAuthClient(raw: unknown, source = "unknown"): OAuthClient 
 }
 
 async function clientFromFile(path: string): Promise<OAuthClient | undefined> {
+  if (resolve(path) === CLIENT_FILE) {
+    const raw = await readPrivateJson(CLIENT_FILE);
+    return raw === undefined ? undefined : parseOAuthClient(raw, CLIENT_FILE);
+  }
   try { return parseOAuthClient(JSON.parse(await readFile(path, "utf8")), path); } catch { return undefined; }
 }
 
@@ -104,7 +144,9 @@ export async function detectOAuthClient(explicitPath?: string): Promise<OAuthCli
     if (!client) throw new Error("Explicit Google OAuth client file is missing or invalid.");
     return client;
   }
-  const candidates = [CLIENT_FILE, resolve("credentials.json"), resolve("oauth-config.json"), await newestDownloadedClient()].filter((value): value is string => Boolean(value));
+  const storedClient = await clientFromFile(CLIENT_FILE);
+  if (storedClient) return storedClient;
+  const candidates = [resolve("credentials.json"), resolve("oauth-config.json"), await newestDownloadedClient()].filter((value): value is string => Boolean(value));
   for (const path of [...new Set(candidates)]) {
     if (await exists(path)) {
       const client = await clientFromFile(path);
@@ -143,7 +185,16 @@ async function setupOAuthInternal(options: { clientFile?: string; openBrowser?: 
 }
 
 async function loadToken(): Promise<StoredToken | undefined> {
-  try { return JSON.parse(await readFile(TOKEN_FILE, "utf8")) as StoredToken; } catch { return undefined; }
+  const raw = await readPrivateJson(TOKEN_FILE);
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("Stored OAuth token is invalid. Run auth_login.");
+  const token = raw as StoredToken;
+  if (typeof token.access_token !== "string" || !token.access_token ||
+      typeof token.expires_at !== "number" || !Number.isFinite(token.expires_at) ||
+      (token.refresh_token !== undefined && typeof token.refresh_token !== "string")) {
+    throw new Error("Stored OAuth token metadata is invalid. Run auth_login.");
+  }
+  return token;
 }
 
 async function refresh(client: OAuthClient, refreshToken: string, previous?: StoredToken): Promise<StoredToken> {
@@ -177,9 +228,25 @@ export function parseTokenResponse(data: Record<string, unknown>, clientId: stri
 // A single server process owns one credential session. Do not refresh while it is being changed.
 let activeRefresh: Promise<string> | undefined;
 let changingCredentials = false;
+let activeOperations = 0;
+const googleOperation = new AsyncLocalStorage<{ accessToken?: Promise<string> }>();
 let environmentToken: { clientId: string; refreshToken: string; token: StoredToken } | undefined;
 
+/** A complete tool invocation uses one credential session and one access token. */
+export async function withGoogleOperation<T>(operation: () => Promise<T>): Promise<T> {
+  if (googleOperation.getStore()) return operation();
+  if (changingCredentials) throw new Error("Google authorization is changing; retry after login/logout completes.");
+  activeOperations++;
+  try { return await googleOperation.run({}, operation); } finally { activeOperations--; }
+}
+
 export async function getAccessToken(): Promise<string> {
+  const operation = googleOperation.getStore();
+  if (!operation) return getUnscopedAccessToken();
+  return operation.accessToken ??= getUnscopedAccessToken();
+}
+
+async function getUnscopedAccessToken(): Promise<string> {
   if (changingCredentials) throw new Error("Google authorization is changing; retry after login/logout completes.");
   if (process.env.GOOGLE_ACCESS_TOKEN) return process.env.GOOGLE_ACCESS_TOKEN;
   if (activeRefresh) return activeRefresh;
@@ -208,6 +275,7 @@ export async function getAccessToken(): Promise<string> {
 
 async function changeCredentials<T>(operation: () => Promise<T>): Promise<T> {
   if (changingCredentials) throw new Error("Another Google authorization change is already in progress.");
+  if (activeOperations > 0) throw new Error("Google Workspace operations are in progress. Retry authorization changes after they finish.");
   changingCredentials = true;
   try {
     await activeRefresh?.catch(() => {});
@@ -232,6 +300,15 @@ async function accountEmail(token: string): Promise<string | undefined> {
 export async function login(profile: ScopeProfile = "workspace-read", timeoutSeconds = 180): Promise<Record<string, unknown>> {
   if (process.env.GOOGLE_ACCESS_TOKEN || process.env.GOOGLE_REFRESH_TOKEN) throw new Error("Environment credentials are active. Remove them before interactive login.");
   return changeCredentials(() => loginInteractive(profile, timeoutSeconds));
+}
+
+export async function connectOAuth(options: { clientFile?: string; profile: ScopeProfile; timeoutSeconds: number }): Promise<Record<string, unknown>> {
+  if (process.env.GOOGLE_ACCESS_TOKEN || process.env.GOOGLE_REFRESH_TOKEN) throw new Error("Environment credentials are active. Remove them before interactive login.");
+  return changeCredentials(async () => {
+    const setup = await setupOAuthInternal({ clientFile: options.clientFile, openBrowser: true });
+    if (!setup["ready"]) return setup;
+    return loginInteractive(options.profile, options.timeoutSeconds);
+  });
 }
 
 async function loginInteractive(profile: ScopeProfile, timeoutSeconds: number): Promise<Record<string, unknown>> {

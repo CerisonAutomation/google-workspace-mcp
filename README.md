@@ -1,6 +1,6 @@
 # Unified Apps Script MCP
 
-One production-oriented MCP server for the full Google Apps Script lifecycle plus an allowlisted Google Workspace REST gateway. It synthesizes the strongest patterns found across the public Apps Script MCP ecosystem without copying their source.
+A local MCP server for Google Apps Script and selected Workspace operations, plus an allowlisted Google REST gateway. It is not a production-certified release. It synthesizes the strongest patterns found across the public Apps Script MCP ecosystem without copying their source.
 
 ## What it combines
 
@@ -9,7 +9,7 @@ One production-oriented MCP server for the full Google Apps Script lifecycle plu
 - Google Workspace coverage through a guarded REST gateway for Sheets, Docs, Drive, Gmail, Calendar, Tasks, Forms and Slides.
 - Automatic OAuth discovery, browser launch, PKCE, one-shot loopback callback, secure token refresh and revocation.
 - MCP safety annotations plus explicit `confirm=true` boundaries for deployment deletion, function execution and generic non-GET requests.
-- Automatic pagination for list tools.
+- Bounded automatic pagination for Apps Script and Drive list tools; explicit continuation tokens for Gmail, Sheets and Calendar listings. Calendar event continuations reuse the original `requestTimeMin` and other filters.
 
 ## OAuth behavior
 
@@ -19,10 +19,10 @@ One production-oriented MCP server for the full Google Apps Script lifecycle plu
 4. Create a **Desktop app** client and download its JSON. No path is normally needed because Downloads is auto-detected.
 5. Call `auth_login`. The system browser opens immediately; the server uses PKCE and receives the callback on a random `127.0.0.1` port. The default profile is now `workspace-read`; explicitly select `apps-script` or `workspace-full` for operations that require write scopes.
 
-A supplied access token takes precedence over all other credentials. An explicitly configured refresh token is used in memory and never overwrites stored tokens. Interactive login is refused while environment credentials are active. Stored tokens must match the configured OAuth client ID; existing token files from older versions require one interactive login to establish that binding. A new login must receive its own refresh token, never inherit an old account's refresh token. Refresh requests are coalesced within a process and serialized against setup/login/logout. The config directory is for **one server process and one account**; do not share it between concurrent independent processes. Google OAuth consent and scope enforcement remain external to this server.
+A supplied access token takes precedence over all other credentials. An explicitly configured refresh token is used in memory and never overwrites stored tokens. Interactive login is refused while environment credentials are active. Stored tokens must match the configured OAuth client ID; existing token files from older versions require one interactive login to establish that binding. A new login must receive its own refresh token, never inherit an old account's refresh token. Refresh requests are coalesced within a process. Each complete Google tool invocation pins one access token, and setup/login/logout are rejected while any tool operation is in flight. `auth_connect` holds the authorization-change gate across setup and login. The config directory remains for **one server process and one account**; do not share it between independent processes. An access token may expire during a long operation; the tool fails rather than silently switching accounts. Google OAuth consent and scope enforcement remain external to this server.
 
 
-Tokens and imported client configuration are stored under `~/.config/unified-appscript-mcp/` with owner-only permissions.
+Tokens and imported client configuration are stored under `~/.config/unified-appscript-mcp/`. Existing credential paths must be regular files/directories, not symlinks. On Unix-like systems the app rejects group/other access and non-owner paths; new files use `0600` and the directory uses `0700`. If an older local config is rejected, inspect its ownership and permissions before correcting them. Windows ACL security is not verified by these mode checks.
 
 ## Install
 
@@ -54,22 +54,23 @@ claude mcp add --transport stdio --scope user unified-appscript -- node /absolut
 
 | Group | Tools |
 |---|---|
-| Authentication | `auth_status`, `auth_setup`, `auth_login`, `auth_logout` |
-| Projects and code | `apps_script_create_project`, `apps_script_get_project`, `apps_script_get_content`, `apps_script_update_content`, `apps_script_open_editor` |
+| Authentication | `auth_status`, `auth_setup`, `auth_login`, `auth_connect`, `auth_logout` |
+| Projects and code | `apps_script_create_project`, `apps_script_get_project`, `apps_script_get_content`, `apps_script_update_content`, `apps_script_patch_file`, `apps_script_open_editor` |
 | Versions | `apps_script_create_version`, `apps_script_list_versions`, `apps_script_get_version` |
-| Deployments | `apps_script_list_deployments`, `apps_script_get_deployment`, `apps_script_create_deployment`, `apps_script_update_deployment`, `apps_script_delete_deployment` |
+| Deployments | `apps_script_list_deployments`, `apps_script_get_deployment`, `apps_script_create_deployment`, `apps_script_update_deployment`, `apps_script_delete_deployment`, `apps_script_publish` |
 | Runtime | `apps_script_run_function`, `apps_script_list_processes`, `apps_script_list_script_processes`, `apps_script_get_metrics` |
-| Workspace | `drive_list_apps_script_projects`, `google_workspace_request` |
+| Workspace tools | `drive_list_apps_script_projects`, `drive_*`, `docs_*`, `sheets_*`, `gmail_*`, `calendar_*` |
+| Raw REST | `google_workspace_request` (allowlisted hosts; non-GET requires confirmation) |
 
 ## Security model
 
 - Google API calls use HTTPS and an explicit host allowlist.
 - OAuth state and PKCE protect the local authorization flow.
 - Token endpoint and Google API errors omit upstream response bodies; successful responses may contain sensitive Workspace records.
-- Credential files use mode `0600`; their directory uses `0700`.
+- Credential files and directories reject unsafe Unix ownership/permissions and symlink paths; see OAuth behavior above.
 - Project writes preserve unmentioned files by default and refuse to lose `appsscript.json`.
 - Writes are not automatically retried, avoiding automatic duplicate versions, deployments or executions. Timeouts and incomplete execution responses require reconciliation against Google execution history; avoid replaying an unconfirmed write.
-- Tools annotated destructive (including Apps Script publish/update, Gmail send/trash, Drive sharing, and Sheets/Docs destructive edits) require explicit `confirm: true`, in addition to the client's approval UI. This is a server-side input guard, not proof of human authorization. Raw REST non-GET operations require the same confirmation. Existing clients must add the new parameter to their calls. Drive sharing supports user email permissions only; ownership transfer is deliberately unsupported by the dedicated tool. API redirects and nonstandard ports are refused; HTTP error messages omit response bodies. Sheets creation with sharing and Calendar creation with guests require confirmation before any API request. Successful responses and total paginated item payloads are limited to 8 MiB; a repeated pagination token is rejected. Narrow list requests rather than expecting unlimited result sets.
+- Tools annotated destructive (including Apps Script publish/update, Gmail send/trash, Drive sharing, and Sheets/Docs destructive edits) require explicit `confirm: true`, in addition to the client's approval UI. This is a server-side input guard, not proof of human authorization. Raw REST non-GET operations require the same confirmation. Existing clients must add the new parameter to their calls. Drive sharing supports user email permissions only; ownership transfer is deliberately unsupported by the dedicated tool. API redirects and nonstandard ports are refused; HTTP error messages omit response bodies. Sheets creation with sharing and Calendar creation with guests require confirmation before any API request. Successful HTTP responses, aggregate paginated item payloads and serialized MCP tool results are limited to 8 MiB; a repeated pagination token is rejected. Gmail search reads metadata in batches of no more than five outstanding requests per invocation and returns a continuation token. Narrow list requests rather than expecting unlimited result sets. A document/sheet created before text insertion or sharing fails is reported with its ID for reconciliation; Apps Script publish reports any confirmed version before an uncertain deployment. No compensating deletes or automatic replay are attempted.
 
 ## Validation
 

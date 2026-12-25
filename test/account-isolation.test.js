@@ -19,9 +19,9 @@ test("isolated account lifecycle: explicit credentials win, refresh single-fligh
   const auth = await import("../dist/auth.js");
   assert.ok(auth.APP_CONFIG_DIR.startsWith(home));
   const file = join(auth.APP_CONFIG_DIR,"credentials.json");
-  await mkdir(dirname(file),{recursive:true});
+  await mkdir(dirname(file),{recursive:true,mode:0o700});
   const local = { client_id:"client-A", access_token:"account-A", refresh_token:"refresh-A", expires_at: Date.now()+3600000, email:"a@example.invalid", scope:"scope-A" };
-  await writeFile(file,JSON.stringify(local));
+  await writeFile(file,JSON.stringify(local),{mode:0o600});
   const calls = [];
   t.mock.method(globalThis,"fetch",async (url,opts)=>{
     calls.push({url:String(url),body:opts.body});

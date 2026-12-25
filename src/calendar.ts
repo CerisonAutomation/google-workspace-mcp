@@ -1,12 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { googleRequest } from "./google.js";
+import { wrapGoogleTool as wrap } from "./tool-result.js";
 
 const enc = encodeURIComponent;
 const BASE = "https://www.googleapis.com/calendar/v3";
-const text = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
-const failure = (error: unknown) => ({ isError: true, content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }] });
-const wrap = <T extends Record<string, unknown>>(fn: (args: T) => Promise<unknown>) => async (args: T) => { try { return text(await fn(args)); } catch (e) { return failure(e); } };
 const r = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const w = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const d = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
@@ -17,9 +15,9 @@ const rfc3339 = z.string().describe("RFC3339 date-time string, e.g. '2025-01-15T
 export function registerCalendarTools(server: McpServer): void {
   server.registerTool("calendar_list_calendars", {
     description: "List all calendars in the authenticated user's Google Calendar list.",
-    inputSchema: {},
+    inputSchema: { pageToken: z.string().min(1).optional().describe("Continuation token from an earlier result.") },
     annotations: r,
-  }, wrap(async () => googleRequest(`${BASE}/users/me/calendarList`)));
+  }, wrap(async ({ pageToken }) => googleRequest(`${BASE}/users/me/calendarList`, { query: { pageToken } })));
 
   server.registerTool("calendar_list_events", {
     description: "List events on a calendar within an optional time range.",
@@ -29,14 +27,20 @@ export function registerCalendarTools(server: McpServer): void {
       timeMax: rfc3339.optional().describe("End of time range (inclusive)."),
       maxResults: z.number().int().min(1).max(2500).default(50).describe("Max events to return."),
       query: z.string().optional().describe("Free text search for events."),
+      pageToken: z.string().min(1).optional().describe("Continuation token from an earlier result. Pass its requestTimeMin as timeMin."),
       singleEvents: z.boolean().default(true).describe("Expand recurring events into individual instances."),
     },
     annotations: r,
-  }, wrap(async ({ calendarId, timeMin, timeMax, maxResults, query, singleEvents }) =>
-    googleRequest(`${BASE}/calendars/${enc(calendarId)}/events`, {
-      query: { timeMin: timeMin ?? new Date().toISOString(), timeMax, maxResults, q: query, singleEvents, orderBy: singleEvents ? "startTime" : undefined },
-    })
-  ));
+  }, wrap(async ({ calendarId, timeMin, timeMax, maxResults, query, singleEvents, pageToken }) => {
+    // The default "now" must not change between pages of the same listing.
+    if (pageToken && !timeMin) throw new Error("Continue a Calendar listing with its original requestTimeMin as timeMin.");
+    const requestTimeMin = timeMin ?? new Date().toISOString();
+    const result = await googleRequest(`${BASE}/calendars/${enc(calendarId)}/events`, {
+      query: { timeMin: requestTimeMin, timeMax, maxResults, q: query, singleEvents, pageToken, orderBy: singleEvents ? "startTime" : undefined },
+    });
+    if (!result || typeof result !== "object" || Array.isArray(result)) throw new Error("Calendar returned no recognized listing.");
+    return { ...result, requestTimeMin };
+  }));
 
   server.registerTool("calendar_get_event", {
     description: "Get a single calendar event by ID.",

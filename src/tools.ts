@@ -1,17 +1,15 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import open from "open";
-import { authStatus, login, logout, setupOAuth, SCOPE_PROFILES } from "./auth.js";
+import { authStatus, connectOAuth, login, logout, setupOAuth, SCOPE_PROFILES } from "./auth.js";
 import { GoogleApiError, driveQueryLiteral, googleRequest, paginated, scriptUrl } from "./google.js";
+import { resourceId, wrapGoogleTool as wrap, wrapLocalTool as localWrap } from "./tool-result.js";
 import { registerSheetsTools } from "./sheets.js";
 import { registerGmailTools } from "./gmail.js";
 import { registerDriveTools } from "./drive.js";
 import { registerDocsTools } from "./docs.js";
 import { registerCalendarTools } from "./calendar.js";
 
-const text = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
-const failure = (error: unknown) => ({ isError: true, content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }] });
-const wrap = <T extends Record<string, unknown>>(fn: (args: T) => Promise<unknown>) => async (args: T) => { try { return text(await fn(args)); } catch (error) { return failure(error); } };
 const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const write = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const destructive = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
@@ -30,7 +28,7 @@ export function registerTools(server: McpServer): void {
     description: "Auto-detect a Desktop OAuth client. If absent, opens Google Auth Platform Clients page; client_secret_*.json in Downloads is auto-detected.",
     inputSchema: { clientFile: z.string().optional(), openBrowser: z.boolean().default(true) },
     annotations: write,
-  }, wrap(async ({ clientFile, openBrowser }) => setupOAuth({ clientFile, openBrowser })));
+  }, localWrap(async ({ clientFile, openBrowser }) => setupOAuth({ clientFile, openBrowser })));
 
   server.registerTool("auth_login", {
     description: "Open the system browser, run Google OAuth with PKCE and a one-shot loopback callback, then store owner-only refresh credentials.",
@@ -41,13 +39,13 @@ export function registerTools(server: McpServer): void {
       timeoutSeconds: z.number().int().min(30).max(600).default(180),
     },
     annotations: write,
-  }, wrap(async ({ profile, timeoutSeconds }) => login(profile, timeoutSeconds)));
+  }, localWrap(async ({ profile, timeoutSeconds }) => login(profile, timeoutSeconds)));
 
   server.registerTool("auth_logout", {
     description: "Revoke stored Google authorization and delete local tokens. Requires explicit confirm=true.",
     inputSchema: { confirm: z.literal(true) },
     annotations: destructive,
-  }, wrap(async () => logout()));
+  }, localWrap(async () => logout()));
 
   // Single-step: setup + login in one call. Replaces the three-step flow for new users.
   server.registerTool("auth_connect", {
@@ -60,11 +58,7 @@ export function registerTools(server: McpServer): void {
       timeoutSeconds: z.number().int().min(30).max(600).default(180),
     },
     annotations: write,
-  }, wrap(async ({ clientFile, profile, timeoutSeconds }) => {
-    const setup = await setupOAuth({ clientFile, openBrowser: true });
-    if (!setup["ready"]) return setup; // No client found yet; browser opened for setup page.
-    return login(profile, timeoutSeconds);
-  }));
+  }, localWrap(async ({ clientFile, profile, timeoutSeconds }) => connectOAuth({ clientFile, profile, timeoutSeconds })));
 
   // ── Apps Script: projects & code ──────────────────────────────────────────
   server.registerTool("apps_script_create_project", {
@@ -194,19 +188,38 @@ export function registerTools(server: McpServer): void {
     if (!finalFiles.some((f) => f.name === "appsscript" && f.type === "JSON")) {
       throw new Error("Refusing publish: appsscript JSON manifest is required. Include it in files or ensure HEAD already has it.");
     }
-    await googleRequest(scriptUrl(`/projects/${enc(scriptId)}/content`), { method: "PUT", body: { files: finalFiles } });
+    try {
+      await googleRequest(scriptUrl(`/projects/${enc(scriptId)}/content`), { method: "PUT", body: { files: finalFiles } });
+    } catch {
+      throw new Error(`Project ${scriptId}: HEAD update is unconfirmed. Inspect HEAD before retrying publish.`);
+    }
 
     // 2. Create a new version.
-    const version = await googleRequest(scriptUrl(`/projects/${enc(scriptId)}/versions`), { method: "POST", body: { description: versionDescription } }) as { versionNumber?: number };
-    const versionNumber = version.versionNumber;
-    if (!versionNumber) throw new Error("Version creation did not return a versionNumber.");
+    let version: { versionNumber?: number };
+    try {
+      version = await googleRequest(scriptUrl(`/projects/${enc(scriptId)}/versions`), { method: "POST", body: { description: versionDescription } }) as { versionNumber?: number };
+    } catch {
+      throw new Error(`Project ${scriptId}: HEAD was updated, but version creation is unconfirmed. Inspect versions before retrying publish.`);
+    }
+    const versionNumber = version?.versionNumber;
+    if (typeof versionNumber !== "number" || !Number.isSafeInteger(versionNumber) || versionNumber <= 0) {
+      throw new Error(`Project ${scriptId}: HEAD was updated, but Google returned no confirmed version number. Inspect versions before retrying publish.`);
+    }
 
     // 3. Create or update the deployment.
     let deployment: unknown;
-    if (deploymentId) {
-      deployment = await googleRequest(scriptUrl(`/projects/${enc(scriptId)}/deployments/${enc(deploymentId)}`), { method: "PUT", body: { deploymentConfig: { versionNumber, description: deploymentDescription, manifestFileName } } });
-    } else {
-      deployment = await googleRequest(scriptUrl(`/projects/${enc(scriptId)}/deployments`), { method: "POST", body: { versionNumber, description: deploymentDescription, manifestFileName } });
+    try {
+      if (deploymentId) {
+        deployment = await googleRequest(scriptUrl(`/projects/${enc(scriptId)}/deployments/${enc(deploymentId)}`), { method: "PUT", body: { deploymentConfig: { versionNumber, description: deploymentDescription, manifestFileName } } });
+      } else {
+        deployment = await googleRequest(scriptUrl(`/projects/${enc(scriptId)}/deployments`), { method: "POST", body: { versionNumber, description: deploymentDescription, manifestFileName } });
+      }
+    } catch {
+      throw new Error(`Project ${scriptId}: HEAD updated and version ${versionNumber} created, but deployment${deploymentId ? " " + deploymentId : ""} is unconfirmed. Inspect deployments before retrying; do not recreate the version.`);
+    }
+    const confirmedDeploymentId = resourceId((deployment as { deploymentId?: unknown } | null)?.deploymentId);
+    if (!confirmedDeploymentId || (deploymentId && confirmedDeploymentId !== deploymentId)) {
+      throw new Error(`Project ${scriptId}: version ${versionNumber} was created, but no deployment ID was confirmed. Inspect deployments before retrying.`);
     }
 
     return { published: true, versionNumber, deployment };

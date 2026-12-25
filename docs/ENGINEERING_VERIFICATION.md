@@ -23,7 +23,7 @@ npm ci --ignore-scripts
 npm run check
 ```
 
-At commit `613560fd`, both Node versions passed a clean lockfile install, type checking, build, and all 10 offline tests. The follow-up API contract fix was verified in a fresh checkout on Node 24.24.0: clean lockfile install, type checking, build and **13/13 offline tests** passed, including three new in-memory MCP scenarios. No Google API request, real credential, email delivery, calendar update, sharing, or deployment took place. The follow-up changes have not yet been rerun on Node 22.
+At commit `613560fd`, both Node versions passed a clean lockfile install, type checking, build, and all 10 offline tests. The follow-up API contract fix was verified in a fresh checkout on Node 24.24.0: clean lockfile install, type checking, build and **13/13 offline tests** passed, including three new in-memory MCP scenarios. The operation-scoped follow-up was then verified against the same locked dependencies on **Node 24.24.0 and Node 22.12.0: type checking, build, and all 21/21 offline tests passed on each runtime**, including the stdio entry point. No Google API request, real credential, email delivery, calendar update, sharing, or deployment took place.
 
 ## Follow-up API contract corrections
 
@@ -31,10 +31,17 @@ At commit `613560fd`, both Node versions passed a clean lockfile install, type c
 - Drive's [permissions.create contract](https://developers.google.com/workspace/drive/api/reference/rest/v3/permissions/create) requires explicit ownership-transfer acknowledgement and notifications. The dedicated sharing tool now rejects the unsupported `owner` role; it only creates email-addressed user permissions with explicit confirmation. Shared-drive listing flags are not passed to non-list methods.
 - These checks exercise the actual MCP tools with mocked responses, not remote Google behavior.
 
+## Operation-scoped hardening
+
+- A common tool wrapper holds an in-process authorization-change gate for the entire invocation. Its access token is memoized within that invocation, including all pages and secondary writes. Tests suspend spreadsheet sharing between two requests, change a synthetic token, and show both requests still use account A; concurrent setup/logout refuse to proceed. A pending mock revocation also blocks an ordinary operation. This is single-process behavior, not a distributed lock, OAuth consent proof or live account-switch test.
+- Stored Unix credential directories and files reject group/other access, unexpected owner and symlinks. The opened credential file is rechecked and opened without following symlinks where the platform supports it. Offline filesystem tests use a temporary home and refuse to revoke or delete through unsafe paths. Windows ACLs and cross-process filesystem replacement are outside this proof.
+- Spreadsheet and document creation report their known IDs when a subsequent write fails; missing IDs or transport ambiguity trigger a reconcile-before-retry error. Apps Script publish reports any confirmed version before an uncertain deployment. No compensating deletes, replay or rollback is attempted.
+- Gmail search uses five concurrent metadata requests at most within one invocation, waits for all already-launched siblings on failure, preserves order, caps aggregate data and returns a page token. Sheets and Calendar list tools expose continuation tokens; Calendar event paging holds the original `requestTimeMin` stable. A shared wrapper caps serialized MCP output to 8 MiB. Tests demonstrate fan-out, aggregate overflow and a failure race without external calls.
+
 ## Release gates still open
 
-- Validate OAuth consent, scopes, account switching and revocation end-to-end in a disposable Workspace account. Two-process use is not supported; single-process serialization is not a distributed credential lock.
-- Validate API contract shapes and all dedicated tools against Google test resources; add a rollback/reconciliation procedure for partial success of multi-step publish, document creation and sharing. No automatic replay of ambiguous writes.
+- Validate OAuth consent, scopes, full account switching and revocation end-to-end in a disposable Workspace account. Whole-tool token pinning and single-process gating are covered by mocks; two-process use is not supported and no distributed credential lock is claimed.
+- Validate API contract shapes and all dedicated tools against Google test resources. Partial-success identifiers and reconcile-before-retry errors exist; actual recovery and rollback still need rehearsal. No automatic replay of ambiguous writes.
 - Recheck the supported Node matrix and dependency advisories before release; restore hosted CI when the owner approves enabling it. The review branch has no GitHub Actions workflow configured, so hosted CI was not verified.
 - A boolean confirmation field is not proof of human authorization. Use a trusted MCP client with explicit approval for outbound or privileged actions. Raw REST uses the Google-granted scopes and is not operation-level authorization.
 - Resource output and user data remain sensitive even on read-only requests. Treat tool-returned text as untrusted data.
